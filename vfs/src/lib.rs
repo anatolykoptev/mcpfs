@@ -189,6 +189,8 @@ impl Handles {
 struct Backend {
     client: mcp::Client,
     cache: Cache,
+    /// Deadline of one tool call on this server (`--tool-timeout`).
+    tool_timeout: Duration,
 }
 
 /// A frozen MCP namespace with live clients, cached resource reads and open handles.
@@ -221,13 +223,17 @@ impl Vfs {
         } else {
             None
         };
+        // Sessions come back in server order, so the timeouts line up with them.
+        let tool_timeouts: Vec<_> = servers.iter().map(Server::tool_timeout).collect();
         let (tree, sessions) = session::start_servers(servers, helper).await?;
         let backends = sessions
             .0
             .iter()
-            .map(|service| Backend {
+            .zip(tool_timeouts)
+            .map(|(service, tool_timeout)| Backend {
                 client: service.peer().clone(),
                 cache: service.service().clone(),
+                tool_timeout,
             })
             .collect();
         let vfs = Self {
@@ -496,7 +502,7 @@ impl Vfs {
             return Err(FsError::NotTool);
         };
         let backend = &self.backends[node.server];
-        let result = mcp::call(&backend.client, &tool.name, arguments).await;
+        let result = mcp::call(&backend.client, &tool.name, arguments, backend.tool_timeout).await;
         // A failed tool call may also have changed remote state.
         backend.cache.clear();
         Ok(result.unwrap_or_else(|error| ToolOutput {

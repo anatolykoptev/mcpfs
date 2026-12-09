@@ -10,13 +10,16 @@ use tokio::runtime::Runtime;
 
 const USAGE: &str = "\
 mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-file PATH] [-- PROGRAM ARG...]
-mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-file PATH | --bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpfs-fusefs mount MOUNTPOINT [--tool-timeout SECS] --server NAME URI [--resource URI]... [--tool-timeout SECS] [--bearer-token-file PATH | --bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
 
 In a named mount, --command consumes arguments up to the next --server.
 
 --bearer-token-file PATH reads the token from a file (mode 0600, owned by the running user) on every
 request, so a rotated token needs no remount. Prefer it to --bearer-token-env: an environment variable
-is inherited by every child process and readable through /proc/PID/environ.";
+is inherited by every child process and readable through /proc/PID/environ.
+
+--tool-timeout SECS bounds one tool call (default 5, as upstream; 1 to 3600). Before the first --server
+it is the default for every server; after a server's URI it overrides that server.";
 
 fn mount(args: &[OsString]) -> Result<bool> {
     let (mountpoint, servers) = parse_mount(args)?;

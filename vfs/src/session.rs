@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
@@ -18,11 +19,17 @@ pub struct Server {
     resources: Vec<String>,
     token_env: Option<String>,
     token_file: Option<TokenFile>,
+    tool_timeout: Duration,
     command: Vec<OsString>,
 }
 
 impl Server {
-    fn parse(name: Option<String>, uri: &OsStr, mut options: &[OsString]) -> Result<Self> {
+    fn parse(
+        name: Option<String>,
+        uri: &OsStr,
+        mut options: &[OsString],
+        tool_timeout: Duration,
+    ) -> Result<Self> {
         let uri = uri.to_str().context("server URI must be UTF-8")?.into();
         let command_flag = if name.is_some() { "--command" } else { "--" };
         let mut server = Self {
@@ -31,6 +38,7 @@ impl Server {
             resources: Vec::new(),
             token_env: None,
             token_file: None,
+            tool_timeout,
             command: Vec::new(),
         };
         while !options.is_empty() {
@@ -76,6 +84,10 @@ impl Server {
                     server.token_file = Some(TokenFile::new(value));
                     options = tail;
                 }
+                [flag, value, tail @ ..] if flag == "--tool-timeout" => {
+                    server.tool_timeout = parse_tool_timeout(value)?;
+                    options = tail;
+                }
                 [flag, command @ ..] if flag == command_flag => {
                     ensure!(
                         !command.is_empty() || server.name.is_none(),
@@ -101,6 +113,10 @@ impl Server {
             }
         }
         Ok(server)
+    }
+
+    pub(crate) fn tool_timeout(&self) -> Duration {
+        self.tool_timeout
     }
 
     /// Fail at startup, before any network I/O, when the token file is unusable.
@@ -135,27 +151,62 @@ impl Server {
     }
 }
 
+/// Seconds, at least 1 and at most an hour: a typo must not turn into "never" or "instantly".
+fn parse_tool_timeout(value: &OsStr) -> Result<Duration> {
+    let secs = value
+        .to_str()
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|secs| (1..=3600).contains(secs))
+        .context("--tool-timeout takes whole seconds from 1 to 3600")?;
+    Ok(Duration::from_secs(secs))
+}
+
 pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>)> {
     match args {
         [mount, flag, specs @ ..] if flag == "--server" => {
-            let mut names = HashSet::new();
-            let mut servers = Vec::new();
-            for spec in specs.split(|arg| arg == "--server") {
-                let [name, uri, options @ ..] = spec else {
-                    bail!("--server requires NAME and URI");
-                };
-                let name = name.to_str().context("server name must be UTF-8")?;
-                ensure!(!name.is_empty(), "server name must not be empty");
-                ensure!(names.insert(name), "duplicate server name {name}");
-                servers.push(Server::parse(Some(name.into()), uri, options)?);
-            }
-            Ok((Path::new(mount), servers))
+            parse_named(mount, specs, mcp::DEFAULT_TOOL_TIMEOUT)
         }
-        [uri, mount, options @ ..] => {
-            Ok((Path::new(mount), vec![Server::parse(None, uri, options)?]))
+        // MOUNT --tool-timeout SECS --server ...: the default for every server that sets none.
+        [mount, flag, secs, server, specs @ ..]
+            if flag == "--tool-timeout" && server == "--server" =>
+        {
+            parse_named(mount, specs, parse_tool_timeout(secs)?)
         }
+        [uri, mount, options @ ..] => Ok((
+            Path::new(mount),
+            vec![Server::parse(
+                None,
+                uri,
+                options,
+                mcp::DEFAULT_TOOL_TIMEOUT,
+            )?],
+        )),
         _ => bail!("expected MCP server options"),
     }
+}
+
+fn parse_named<'a>(
+    mount: &'a OsString,
+    specs: &[OsString],
+    tool_timeout: Duration,
+) -> Result<(&'a Path, Vec<Server>)> {
+    let mut names = HashSet::new();
+    let mut servers = Vec::new();
+    for spec in specs.split(|arg| arg == "--server") {
+        let [name, uri, options @ ..] = spec else {
+            bail!("--server requires NAME and URI");
+        };
+        let name = name.to_str().context("server name must be UTF-8")?;
+        ensure!(!name.is_empty(), "server name must not be empty");
+        ensure!(names.insert(name), "duplicate server name {name}");
+        servers.push(Server::parse(
+            Some(name.into()),
+            uri,
+            options,
+            tool_timeout,
+        )?);
+    }
+    Ok((Path::new(mount), servers))
 }
 
 struct StartupFailure {
@@ -544,5 +595,47 @@ mod tests {
         assert!(text.contains("bearer token for secured"), "{text}");
         assert!(text.contains(path.to_str().unwrap()), "{text}");
         assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    #[test]
+    fn tool_timeout_defaults_to_five_seconds_and_is_set_per_server_or_for_all() {
+        let timeouts = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            parse_mount(&args).map(|(_, servers)| {
+                servers
+                    .iter()
+                    .map(|s| s.tool_timeout.as_secs())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let s = "--server";
+        assert_eq!(timeouts(&["/m", s, "a", "https://x/a"]).unwrap(), [5]);
+        assert_eq!(
+            timeouts(&[
+                "/m",
+                "--tool-timeout",
+                "60",
+                s,
+                "a",
+                "https://x/a",
+                s,
+                "b",
+                "https://x/b",
+                "--tool-timeout",
+                "7"
+            ])
+            .unwrap(),
+            [60, 7]
+        );
+        assert_eq!(
+            timeouts(&["https://x/a", "/m", "--tool-timeout", "120"]).unwrap(),
+            [120]
+        );
+        for bad in ["0", "-1", "abc", "3601", "1.5", ""] {
+            assert!(
+                timeouts(&["/m", s, "a", "https://x/a", "--tool-timeout", bad]).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 }
