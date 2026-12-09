@@ -349,6 +349,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.authorized():
             return
+        if "--request-log" in sys.argv and self.headers.get("Last-Event-ID"):
+            stale = Session.per_process and not Session.accepts(self.headers.get("Mcp-Session-Id"))
+            with open(flag_value("--request-log"), "a") as log:
+                print("GET Last-Event-ID", 404 if stale else 405, file=log)
         if (
             Session.per_process
             and self.path == "/mcp"
@@ -412,10 +416,14 @@ class Handler(BaseHTTPRequestHandler):
         if drop:
             if "--expire-session-after-drop" in sys.argv:
                 Session.forget()
-            if drop == "sse":
+            if drop in {"sse", "sse-id"}:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
+                if drop == "sse-id":
+                    # An event id with no result: the client resumes this request with a
+                    # Last-Event-ID GET, which a forgotten session answers with 404.
+                    self.wfile.write(b"id: dropped-1\nretry: 0\n\n")
                 self.wfile.flush()
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)

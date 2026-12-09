@@ -188,6 +188,44 @@ async fn a_call_whose_stream_broke_before_the_session_expired_runs_once() {
 }
 
 #[tokio::test]
+async fn a_call_whose_resume_get_was_refused_runs_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = path(dir.path(), "calls");
+    let requests = path(dir.path(), "requests");
+    let port = free_port();
+    let _fixture = Fixture::start(
+        port,
+        &[
+            "--session",
+            "per-process",
+            "--drop-after-dispatch",
+            "sse-id",
+            "--expire-session-after-drop",
+            "--call-log",
+            calls.to_str().unwrap(),
+            "--request-log",
+            requests.to_str().unwrap(),
+        ],
+    )
+    .await;
+    let (vfs, _sessions, tool) = mount(port).await;
+
+    assert!(!call(&vfs, tool).await, "the interrupted call must fail");
+    assert_eq!(lines(&calls), ["do_stuff"]);
+    let log = lines(&requests);
+    assert_eq!(count(&log, "GET Last-Event-ID 404"), 1, "{log:?}");
+
+    assert!(call(&vfs, tool).await, "the next call must succeed");
+    assert_eq!(
+        lines(&calls),
+        ["do_stuff", "do_stuff"],
+        "a call was replayed"
+    );
+    let log = lines(&requests);
+    assert_eq!(count(&log, "tools/call"), 2, "{log:?}");
+}
+
+#[tokio::test]
 async fn a_call_refused_while_the_server_is_down_fails_alone() {
     let dir = tempfile::tempdir().unwrap();
     let calls = path(dir.path(), "calls");
