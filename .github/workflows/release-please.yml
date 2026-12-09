@@ -20,23 +20,21 @@ jobs:
     runs-on: ubuntu-24.04-arm
     permissions: {}
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-      version: ${{ steps.release.outputs.version }}
-      major: ${{ steps.release.outputs.major }}
-      minor: ${{ steps.release.outputs.minor }}
-      patch: ${{ steps.release.outputs.patch }}
       prs_created: ${{ steps.release.outputs.prs_created }}
       pr_branch: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
     steps:
-      # An App token, not GITHUB_TOKEN: PRs and pushes made with GITHUB_TOKEN do not
-      # start workflow runs, so the release PR would never get its checks.
+      # An App token, not GITHUB_TOKEN: PRs and tags made with GITHUB_TOKEN do not start
+      # workflow runs, so the release PR would get no checks and the tag would not start
+      # release-build.yml. Scoped to what release-please writes: tag + release, PR, labels.
       - name: Mint the release bot token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: bot-token
         with:
           app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
 
       - name: Run release-please
         uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
@@ -55,24 +53,29 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Mint the release bot token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        id: bot-token
-        with:
-          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
-          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
-
       - name: Checkout the release PR branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.release-please.outputs.pr_branch }}
-          token: ${{ steps.bot-token.outputs.token }}
+          persist-credentials: false
+
+      # The base revision's lock is the one that matches its manifest; fetching from it
+      # fills the registry cache so the offline update below can resolve the workspace.
+      - name: Checkout main to warm the registry cache
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          path: base
+          persist-credentials: false
 
       - name: Install Rust 1.100.1
         # dtolnay/rust-toolchain has no release tags beyond v1; pinned to master head 2026-11-15.
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.100.1
+
+      - name: Fetch the locked dependencies
+        run: cargo fetch --locked --manifest-path base/Cargo.toml
 
       # release-please bumps Cargo.toml only; the lock must follow or `--locked` builds fail.
       # --workspace --offline rewrites the workspace members' versions and nothing else:
@@ -83,35 +86,46 @@ jobs:
       - name: Check that only workspace member versions changed
         run: |
           git show HEAD:Cargo.lock > /tmp/Cargo.lock.before
-          python3 -I - /tmp/Cargo.lock.before Cargo.lock <<'PY'
-          import sys, tomllib
+          cargo metadata --no-deps --offline --format-version 1 > /tmp/metadata.json
+          python3 -I - /tmp/Cargo.lock.before Cargo.lock /tmp/metadata.json <<'PY'
+          import json, sys, tomllib
 
-          def load(path):
+          def packages(path):
               with open(path, "rb") as f:
-                  return {(p["name"], p.get("source")): p for p in tomllib.load(f)["package"]}
+                  return tomllib.load(f)["package"]
 
-          before, after = load(sys.argv[1]), load(sys.argv[2])
-          bad = []
-          for key in before.keys() ^ after.keys():
-              bad.append(f"package set changed: {key[0]}")
-          for key in before.keys() & after.keys():
-              old, new = dict(before[key]), dict(after[key])
-              if old == new:
-                  continue
-              if key[1] is not None:
-                  bad.append(f"third-party package changed: {key[0]}")
-                  continue
-              old.pop("version", None)
-              new.pop("version", None)
-              if old != new:
-                  bad.append(f"workspace member changed beyond its version: {key[0]}")
-          if bad:
-              sys.exit("Cargo.lock drift:\n" + "\n".join(sorted(bad)))
+          with open(sys.argv[3]) as f:
+              members = {p["name"] for p in json.load(f)["packages"]}
+
+          def normalized(path):
+              # Every entry is kept, in order; only a workspace member's version is blanked.
+              out = []
+              for p in packages(path):
+                  p = dict(p)
+                  if p["name"] in members and "source" not in p:
+                      p["version"] = ""
+                  out.append(p)
+              return out
+
+          before, after = normalized(sys.argv[1]), normalized(sys.argv[2])
+          if before != after:
+              names = sorted({p["name"] for p in before + after if p not in before or p not in after})
+              sys.exit("Cargo.lock drift beyond workspace member versions: " + ", ".join(names))
           PY
+
+      # The write token is minted last, scoped to contents, and given to the push step only.
+      - name: Mint the release bot token
+        id: bot-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
 
       - name: Commit Cargo.lock to the release PR
         env:
           BRANCH: ${{ needs.release-please.outputs.pr_branch }}
+          BOT_TOKEN: ${{ steps.bot-token.outputs.token }}
         run: |
           if git diff --quiet -- Cargo.lock; then
             echo "Cargo.lock already matches the release PR"
@@ -121,87 +135,4 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Cargo.lock
           git commit -m "chore: refresh Cargo.lock for the release"
-          git push origin "HEAD:refs/heads/${BRANCH}"
-
-  build:
-    name: Build ${{ matrix.target }}
-    needs: release-please
-    if: needs.release-please.outputs.release_created == 'true'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    permissions:
-      contents: write      # gh release upload
-      id-token: write      # build provenance attestation
-      attestations: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04-arm   # glibc 2.35 floor
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04       # glibc 2.35 floor
-          - target: aarch64-apple-darwin
-            os: macos-26
-          - target: x86_64-apple-darwin
-            os: macos-26-intel
-    env:
-      TAG: ${{ needs.release-please.outputs.tag_name }}
-      VERSION: ${{ needs.release-please.outputs.version }}
-      TARGET: ${{ matrix.target }}
-    steps:
-      - name: Checkout the release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
-          persist-credentials: false
-
-      - name: Install Rust 1.100.1
-        # dtolnay/rust-toolchain has no release tags beyond v1; pinned to master head 2026-11-15.
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
-        with:
-          toolchain: 1.100.1
-
-      - name: Install Linux deps (FUSE)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y fuse3 pkg-config libssl-dev
-          test -c /dev/fuse
-
-      - name: Check the runner builds the matrix target
-        run: |
-          host=$(rustc -vV | sed -n 's/^host: //p')
-          test "$host" = "$TARGET"
-
-      # The only place the x86_64 builds are exercised against a real mount.
-      - name: make test-live
-        run: make test-live
-
-      - name: Build
-        run: cargo build --locked --release -p oxmcp -p oxmcp-tool
-
-      - name: Check the binary reports the release version
-        run: test "$(./target/release/oxmcp --version)" = "$VERSION"
-
-      - name: Pack
-        run: |
-          name="oxmcp-${VERSION}-${TARGET}"
-          mkdir -p "dist/${name}"
-          cp target/release/oxmcp target/release/oxmcp-tool LICENSE NOTICE "dist/${name}/"
-          python3 -I scripts/third_party_notices.py --target "$TARGET" . "dist/${name}/THIRD-PARTY-NOTICES.txt"
-          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
-          (cd dist && shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256")
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/oxmcp-${{ needs.release-please.outputs.version }}-${{ matrix.target }}.tar.gz
-
-      - name: Upload to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          name="oxmcp-${VERSION}-${TARGET}"
-          gh release upload "$TAG" "dist/${name}.tar.gz" "dist/${name}.tar.gz.sha256" \
-            --repo "$GITHUB_REPOSITORY" --clobber
+          git push "https://x-access-token:${BOT_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
