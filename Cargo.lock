@@ -745,13 +745,16 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "futures",
+ "nix 0.29.0",
  "reqwest",
  "rmcp",
  "serde_json",
  "sha2",
  "sse-stream",
+ "tempfile",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]

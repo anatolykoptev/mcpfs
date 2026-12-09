@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::token::TokenFile;
 use crate::{mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
@@ -16,6 +17,7 @@ pub struct Server {
     uri: String,
     resources: Vec<String>,
     token_env: Option<String>,
+    token_file: Option<TokenFile>,
     command: Vec<OsString>,
 }
 
@@ -28,6 +30,7 @@ impl Server {
             uri,
             resources: Vec::new(),
             token_env: None,
+            token_file: None,
             command: Vec::new(),
         };
         while !options.is_empty() {
@@ -45,6 +48,10 @@ impl Server {
                         "--bearer-token-env is only valid for HTTP servers"
                     );
                     ensure!(server.token_env.is_none(), "duplicate --bearer-token-env");
+                    ensure!(
+                        server.token_file.is_none(),
+                        "--bearer-token-file and --bearer-token-env are mutually exclusive"
+                    );
                     let env = value
                         .to_str()
                         .context("environment variable name must be UTF-8")?;
@@ -53,6 +60,20 @@ impl Server {
                         "invalid bearer token environment variable name"
                     );
                     server.token_env = Some(env.into());
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--bearer-token-file" => {
+                    ensure!(
+                        server.uri != "stdio://",
+                        "--bearer-token-file is only valid for HTTP servers"
+                    );
+                    ensure!(server.token_file.is_none(), "duplicate --bearer-token-file");
+                    ensure!(
+                        server.token_env.is_none(),
+                        "--bearer-token-file and --bearer-token-env are mutually exclusive"
+                    );
+                    ensure!(!value.is_empty(), "--bearer-token-file requires a path");
+                    server.token_file = Some(TokenFile::new(value));
                     options = tail;
                 }
                 [flag, command @ ..] if flag == command_flag => {
@@ -82,8 +103,23 @@ impl Server {
         Ok(server)
     }
 
+    /// Fail at startup, before any network I/O, when the token file is unusable.
+    /// Later requests read the file again, so a rotated token needs no remount.
+    fn check_token_file(&self) -> Result<()> {
+        if let Some(file) = &self.token_file {
+            let label = self.name.as_deref().unwrap_or("MCP server");
+            file.read()
+                .map(drop)
+                .with_context(|| format!("bearer token for {label}"))?;
+        }
+        Ok(())
+    }
+
     fn bearer_token(&self) -> Result<Option<String>> {
-        if let Some(env) = &self.token_env {
+        if self.token_file.is_some() {
+            // The file is read per request; no copy of the token is held here.
+            Ok(None)
+        } else if let Some(env) = &self.token_env {
             let token =
                 std::env::var(env).with_context(|| format!("reading bearer token from {env}"))?;
             ensure!(
@@ -136,7 +172,13 @@ async fn start_server(
     paths: tree::Paths,
 ) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
-    let connect = mcp::connect(&server.uri, &server.command, token.as_deref(), token_envs);
+    let connect = mcp::connect(
+        &server.uri,
+        &server.command,
+        token.as_deref(),
+        server.token_file.as_ref(),
+        token_envs,
+    );
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
@@ -199,6 +241,9 @@ pub(crate) async fn start_servers(
     );
     let paths = tree::Paths::for_mount(servers.len(), servers[0].name.is_some())?;
     let helper: Arc<Path> = Arc::from(helper);
+    for server in &servers {
+        server.check_token_file()?;
+    }
     let tokens: Vec<_> = servers
         .iter()
         .map(Server::bearer_token)
@@ -388,5 +433,116 @@ mod tests {
                 .to_string()
                 .contains("duplicate server name")
         );
+    }
+
+    #[test]
+    fn token_file_is_scoped_to_its_server_and_excludes_the_env_form() {
+        let args = [
+            "/mount",
+            "--server",
+            "a",
+            "https://example.com/a",
+            "--bearer-token-file",
+            "/run/a.token",
+            "--server",
+            "b",
+            "https://example.com/b",
+            "--bearer-token-env",
+            "B_TOKEN",
+        ]
+        .map(OsString::from);
+        let (_, servers) = parse_mount(&args).unwrap();
+        assert_eq!(
+            servers[0].token_file.as_ref().map(|f| f.path()),
+            Some(Path::new("/run/a.token"))
+        );
+        assert!(servers[0].token_env.is_none());
+        assert!(servers[1].token_file.is_none());
+        assert_eq!(servers[1].token_env.as_deref(), Some("B_TOKEN"));
+
+        let single = [
+            "https://example.com/mcp",
+            "/mount",
+            "--bearer-token-file",
+            "/t",
+        ]
+        .map(OsString::from);
+        assert!(parse_mount(&single).unwrap().1[0].token_file.is_some());
+
+        for bad in [
+            &[
+                "/m",
+                "--server",
+                "a",
+                "https://x/y",
+                "--bearer-token-file",
+                "/t",
+                "--bearer-token-env",
+                "E",
+            ][..],
+            &[
+                "/m",
+                "--server",
+                "a",
+                "https://x/y",
+                "--bearer-token-env",
+                "E",
+                "--bearer-token-file",
+                "/t",
+            ],
+            &[
+                "/m",
+                "--server",
+                "a",
+                "https://x/y",
+                "--bearer-token-file",
+                "/t",
+                "--bearer-token-file",
+                "/u",
+            ],
+            &[
+                "/m",
+                "--server",
+                "a",
+                "stdio://",
+                "--bearer-token-file",
+                "/t",
+                "--command",
+                "x",
+            ],
+        ] {
+            let args: Vec<OsString> = bad.iter().map(OsString::from).collect();
+            assert!(parse_mount(&args).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unusable_token_file_fails_startup_naming_server_and_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "hunter2hunter2\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let args: Vec<OsString> = [
+            "/mount",
+            "--server",
+            "secured",
+            // Nothing listens here: reaching the network would give a different error.
+            "http://127.0.0.1:1/mcp",
+            "--bearer-token-file",
+            path.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let (_, servers) = parse_mount(&args).unwrap();
+        let error = start_servers(servers, Path::new("mcpfs"))
+            .await
+            .err()
+            .unwrap();
+        let text = format!("{error:#}");
+        assert!(text.contains("bearer token for secured"), "{text}");
+        assert!(text.contains(path.to_str().unwrap()), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
     }
 }

@@ -31,6 +31,7 @@ use crate::cache::{self, Cache, Data, FetchTime, ReadInterests};
 use crate::catalog_budget::CatalogBudget;
 use crate::catalog_result::{LIST_SKILLS, RAW_CATALOG, READ_DIRECTORY};
 use crate::stdio::StdioTransport;
+use crate::token::TokenFile;
 use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
     add_skill_file, component, uri_path,
@@ -283,6 +284,7 @@ pub(crate) async fn connect(
     uri: &str,
     command: &[OsString],
     bearer_token: Option<&str>,
+    token_file: Option<&TokenFile>,
     token_envs: &[String],
 ) -> Result<Session> {
     let cache = Cache::default();
@@ -312,13 +314,14 @@ pub(crate) async fn connect(
         "expected an http(s) endpoint or stdio://"
     );
     let mut config = StreamableHttpClientTransportConfig::with_uri(uri.to_owned());
-    if let Some(token) = bearer_token {
+    // A token file is read per request by the HTTP client; the SDK's static header is for env tokens.
+    if let (Some(token), None) = (bearer_token, token_file) {
         config = config.auth_header(token);
     }
     // A lost response must never cause this client to replay a side-effecting tool call.
     config.reinit_on_expired_session = false;
-    let transport =
-        StreamableHttpClientTransport::with_client(crate::http::BoundedHttpClient::new()?, config);
+    let client = crate::http::BoundedHttpClient::new(token_file.cloned().map(Arc::new))?;
+    let transport = StreamableHttpClientTransport::with_client(client, config);
     Ok(timeout(TIMEOUT, cache.serve_with_lifecycle(transport, mode)).await??)
 }
 
@@ -843,7 +846,9 @@ mod tests {
     #[tokio::test]
     async fn paginated_discovery_admits_entries_and_cursor_together() {
         let command = server_command("--modern");
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, None, &[])
+            .await
+            .unwrap();
         let servers = Paths::for_mount(2, true).unwrap();
         let initial = servers[1].bytes.remaining();
         let entries = list(
@@ -895,7 +900,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let (_server, _lines, uri) = http_fixture(&[]).await;
-            let service = connect(&uri, &[], None, &[]).await.unwrap();
+            let service = connect(&uri, &[], None, None, &[]).await.unwrap();
             let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
                 .await
                 .unwrap();
@@ -910,7 +915,9 @@ mod tests {
     #[tokio::test]
     async fn catalog_extensions_preserve_metadata_over_stdio() {
         let command = server_command("--extension-meta");
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, None, &[])
+            .await
+            .unwrap();
         check_extension_discovery(service).await;
     }
 
@@ -922,7 +929,7 @@ mod tests {
             &["--extension-meta", "--resume-extension"],
         ] {
             let (_server, _lines, uri) = http_fixture(args).await;
-            let service = connect(&uri, &[], None, &[]).await.unwrap();
+            let service = connect(&uri, &[], None, None, &[]).await.unwrap();
             check_extension_discovery(service).await;
         }
     }
@@ -972,7 +979,7 @@ mod tests {
                 .max_concurrent_requests(1)
                 .reinit_on_expired_session(false);
             let transport = StreamableHttpClientTransport::with_client(
-                crate::http::BoundedHttpClient::new().unwrap(),
+                crate::http::BoundedHttpClient::new(None).unwrap(),
                 config,
             );
             let service = Cache::default()
@@ -1022,7 +1029,9 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         for scheme in ["sse+http", "sse+https"] {
             let uri = format!("{scheme}://127.0.0.1:0/sse");
-            let error = rt.block_on(connect(&uri, &[], None, &[])).unwrap_err();
+            let error = rt
+                .block_on(connect(&uri, &[], None, None, &[]))
+                .unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "expected an http(s) endpoint or stdio://"
@@ -1049,7 +1058,7 @@ mod tests {
                     vec!["resources", "tools"],
                 ),
             ] {
-                let service = connect("stdio://", &server_command(mode), None, &[])
+                let service = connect("stdio://", &server_command(mode), None, None, &[])
                     .await
                     .unwrap();
                 let tree = catalog(service.peer(), &extra, Path::new("mcpfs"), Paths::default())
@@ -1073,7 +1082,7 @@ mod tests {
     fn dynamic_skill_directory_preserves_nested_manifest() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let service = connect("stdio://", &server_command("--modern"), None, &[])
+            let service = connect("stdio://", &server_command("--modern"), None, None, &[])
                 .await
                 .unwrap();
             let client = service.peer();
@@ -1116,7 +1125,7 @@ mod tests {
 
     #[tokio::test]
     async fn equivalent_manifest_rows_project_each_file_once() {
-        let service = connect("stdio://", &server_command("--modern"), None, &[])
+        let service = connect("stdio://", &server_command("--modern"), None, None, &[])
             .await
             .unwrap();
         let uri = "repo://manual/SKILL.md";
@@ -1194,7 +1203,7 @@ mod tests {
         rt.block_on(async {
             for mode in ["--modern", "--legacy", "--corrupt"] {
                 let cmd = server_command(mode);
-                let service = connect("stdio://", &cmd, None, &[]).await.unwrap();
+                let service = connect("stdio://", &cmd, None, None, &[]).await.unwrap();
                 let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
                     .await
                     .unwrap();
