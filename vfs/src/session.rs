@@ -2,11 +2,13 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::token::TokenFile;
 use crate::{mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
@@ -16,11 +18,19 @@ pub struct Server {
     uri: String,
     resources: Vec<String>,
     token_env: Option<String>,
+    token_file: Option<TokenFile>,
+    tool_timeout: Duration,
+    exclude_tools: Vec<String>,
     command: Vec<OsString>,
 }
 
 impl Server {
-    fn parse(name: Option<String>, uri: &OsStr, mut options: &[OsString]) -> Result<Self> {
+    fn parse(
+        name: Option<String>,
+        uri: &OsStr,
+        mut options: &[OsString],
+        tool_timeout: Duration,
+    ) -> Result<Self> {
         let uri = uri.to_str().context("server URI must be UTF-8")?.into();
         let command_flag = if name.is_some() { "--command" } else { "--" };
         let mut server = Self {
@@ -28,6 +38,9 @@ impl Server {
             uri,
             resources: Vec::new(),
             token_env: None,
+            token_file: None,
+            tool_timeout,
+            exclude_tools: Vec::new(),
             command: Vec::new(),
         };
         while !options.is_empty() {
@@ -45,6 +58,10 @@ impl Server {
                         "--bearer-token-env is only valid for HTTP servers"
                     );
                     ensure!(server.token_env.is_none(), "duplicate --bearer-token-env");
+                    ensure!(
+                        server.token_file.is_none(),
+                        "--bearer-token-file and --bearer-token-env are mutually exclusive"
+                    );
                     let env = value
                         .to_str()
                         .context("environment variable name must be UTF-8")?;
@@ -53,6 +70,30 @@ impl Server {
                         "invalid bearer token environment variable name"
                     );
                     server.token_env = Some(env.into());
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--bearer-token-file" => {
+                    ensure!(
+                        server.uri != "stdio://",
+                        "--bearer-token-file is only valid for HTTP servers"
+                    );
+                    ensure!(server.token_file.is_none(), "duplicate --bearer-token-file");
+                    ensure!(
+                        server.token_env.is_none(),
+                        "--bearer-token-file and --bearer-token-env are mutually exclusive"
+                    );
+                    ensure!(!value.is_empty(), "--bearer-token-file requires a path");
+                    server.token_file = Some(TokenFile::new(value));
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--exclude-tool" => {
+                    let tool = value.to_str().context("tool name must be UTF-8")?;
+                    ensure!(!tool.is_empty(), "--exclude-tool requires a tool name");
+                    server.exclude_tools.push(tool.into());
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--tool-timeout" => {
+                    server.tool_timeout = parse_tool_timeout(value)?;
                     options = tail;
                 }
                 [flag, command @ ..] if flag == command_flag => {
@@ -82,8 +123,27 @@ impl Server {
         Ok(server)
     }
 
+    pub(crate) fn tool_timeout(&self) -> Duration {
+        self.tool_timeout
+    }
+
+    /// Fail at startup, before any network I/O, when the token file is unusable.
+    /// Later requests read the file again, so a rotated token needs no remount.
+    fn check_token_file(&self) -> Result<()> {
+        if let Some(file) = &self.token_file {
+            let label = self.name.as_deref().unwrap_or("MCP server");
+            file.read()
+                .map(drop)
+                .with_context(|| format!("bearer token for {label}"))?;
+        }
+        Ok(())
+    }
+
     fn bearer_token(&self) -> Result<Option<String>> {
-        if let Some(env) = &self.token_env {
+        if self.token_file.is_some() {
+            // The file is read per request; no copy of the token is held here.
+            Ok(None)
+        } else if let Some(env) = &self.token_env {
             let token =
                 std::env::var(env).with_context(|| format!("reading bearer token from {env}"))?;
             ensure!(
@@ -99,27 +159,62 @@ impl Server {
     }
 }
 
+/// Seconds, at least 1 and at most an hour: a typo must not turn into "never" or "instantly".
+fn parse_tool_timeout(value: &OsStr) -> Result<Duration> {
+    let secs = value
+        .to_str()
+        .and_then(|text| text.parse::<u64>().ok())
+        .filter(|secs| (1..=3600).contains(secs))
+        .context("--tool-timeout takes whole seconds from 1 to 3600")?;
+    Ok(Duration::from_secs(secs))
+}
+
 pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>)> {
     match args {
         [mount, flag, specs @ ..] if flag == "--server" => {
-            let mut names = HashSet::new();
-            let mut servers = Vec::new();
-            for spec in specs.split(|arg| arg == "--server") {
-                let [name, uri, options @ ..] = spec else {
-                    bail!("--server requires NAME and URI");
-                };
-                let name = name.to_str().context("server name must be UTF-8")?;
-                ensure!(!name.is_empty(), "server name must not be empty");
-                ensure!(names.insert(name), "duplicate server name {name}");
-                servers.push(Server::parse(Some(name.into()), uri, options)?);
-            }
-            Ok((Path::new(mount), servers))
+            parse_named(mount, specs, mcp::DEFAULT_TOOL_TIMEOUT)
         }
-        [uri, mount, options @ ..] => {
-            Ok((Path::new(mount), vec![Server::parse(None, uri, options)?]))
+        // MOUNT --tool-timeout SECS --server ...: the default for every server that sets none.
+        [mount, flag, secs, server, specs @ ..]
+            if flag == "--tool-timeout" && server == "--server" =>
+        {
+            parse_named(mount, specs, parse_tool_timeout(secs)?)
         }
+        [uri, mount, options @ ..] => Ok((
+            Path::new(mount),
+            vec![Server::parse(
+                None,
+                uri,
+                options,
+                mcp::DEFAULT_TOOL_TIMEOUT,
+            )?],
+        )),
         _ => bail!("expected MCP server options"),
     }
+}
+
+fn parse_named<'a>(
+    mount: &'a OsString,
+    specs: &[OsString],
+    tool_timeout: Duration,
+) -> Result<(&'a Path, Vec<Server>)> {
+    let mut names = HashSet::new();
+    let mut servers = Vec::new();
+    for spec in specs.split(|arg| arg == "--server") {
+        let [name, uri, options @ ..] = spec else {
+            bail!("--server requires NAME and URI");
+        };
+        let name = name.to_str().context("server name must be UTF-8")?;
+        ensure!(!name.is_empty(), "server name must not be empty");
+        ensure!(names.insert(name), "duplicate server name {name}");
+        servers.push(Server::parse(
+            Some(name.into()),
+            uri,
+            options,
+            tool_timeout,
+        )?);
+    }
+    Ok((Path::new(mount), servers))
 }
 
 struct StartupFailure {
@@ -136,7 +231,13 @@ async fn start_server(
     paths: tree::Paths,
 ) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
-    let connect = mcp::connect(&server.uri, &server.command, token.as_deref(), token_envs);
+    let connect = mcp::connect(
+        &server.uri,
+        &server.command,
+        token.as_deref(),
+        server.token_file.as_ref(),
+        token_envs,
+    );
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
@@ -149,7 +250,13 @@ async fn start_server(
     let discover = async {
         tokio::time::timeout(
             mcp::TIMEOUT,
-            mcp::catalog(service.peer(), &server.resources, helper, paths),
+            mcp::catalog(
+                service.peer(),
+                &server.resources,
+                helper,
+                paths,
+                &server.exclude_tools,
+            ),
         )
         .await?
     };
@@ -199,6 +306,9 @@ pub(crate) async fn start_servers(
     );
     let paths = tree::Paths::for_mount(servers.len(), servers[0].name.is_some())?;
     let helper: Arc<Path> = Arc::from(helper);
+    for server in &servers {
+        server.check_token_file()?;
+    }
     let tokens: Vec<_> = servers
         .iter()
         .map(Server::bearer_token)
@@ -388,5 +498,189 @@ mod tests {
                 .to_string()
                 .contains("duplicate server name")
         );
+    }
+
+    #[test]
+    fn token_file_is_scoped_to_its_server_and_excludes_the_env_form() {
+        let args = [
+            "/mount",
+            "--server",
+            "a",
+            "https://example.com/a",
+            "--bearer-token-file",
+            "/run/a.token",
+            "--server",
+            "b",
+            "https://example.com/b",
+            "--bearer-token-env",
+            "B_TOKEN",
+        ]
+        .map(OsString::from);
+        let (_, servers) = parse_mount(&args).unwrap();
+        assert_eq!(
+            servers[0].token_file.as_ref().map(|f| f.path()),
+            Some(Path::new("/run/a.token"))
+        );
+        assert!(servers[0].token_env.is_none());
+        assert!(servers[1].token_file.is_none());
+        assert_eq!(servers[1].token_env.as_deref(), Some("B_TOKEN"));
+
+        let single = [
+            "https://example.com/mcp",
+            "/mount",
+            "--bearer-token-file",
+            "/t",
+        ]
+        .map(OsString::from);
+        assert!(parse_mount(&single).unwrap().1[0].token_file.is_some());
+
+        for bad in [
+            &[
+                "/m",
+                "--server",
+                "a",
+                "https://x/y",
+                "--bearer-token-file",
+                "/t",
+                "--bearer-token-env",
+                "E",
+            ][..],
+            &[
+                "/m",
+                "--server",
+                "a",
+                "https://x/y",
+                "--bearer-token-env",
+                "E",
+                "--bearer-token-file",
+                "/t",
+            ],
+            &[
+                "/m",
+                "--server",
+                "a",
+                "https://x/y",
+                "--bearer-token-file",
+                "/t",
+                "--bearer-token-file",
+                "/u",
+            ],
+            &[
+                "/m",
+                "--server",
+                "a",
+                "stdio://",
+                "--bearer-token-file",
+                "/t",
+                "--command",
+                "x",
+            ],
+        ] {
+            let args: Vec<OsString> = bad.iter().map(OsString::from).collect();
+            assert!(parse_mount(&args).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unusable_token_file_fails_startup_naming_server_and_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "hunter2hunter2\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let args: Vec<OsString> = [
+            "/mount",
+            "--server",
+            "secured",
+            // Nothing listens here: reaching the network would give a different error.
+            "http://127.0.0.1:1/mcp",
+            "--bearer-token-file",
+            path.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let (_, servers) = parse_mount(&args).unwrap();
+        let error = start_servers(servers, Path::new("mcpfs"))
+            .await
+            .err()
+            .unwrap();
+        let text = format!("{error:#}");
+        assert!(text.contains("bearer token for secured"), "{text}");
+        assert!(text.contains(path.to_str().unwrap()), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    #[test]
+    fn tool_timeout_defaults_to_five_seconds_and_is_set_per_server_or_for_all() {
+        let timeouts = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            parse_mount(&args).map(|(_, servers)| {
+                servers
+                    .iter()
+                    .map(|s| s.tool_timeout.as_secs())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let s = "--server";
+        assert_eq!(timeouts(&["/m", s, "a", "https://x/a"]).unwrap(), [5]);
+        assert_eq!(
+            timeouts(&[
+                "/m",
+                "--tool-timeout",
+                "60",
+                s,
+                "a",
+                "https://x/a",
+                s,
+                "b",
+                "https://x/b",
+                "--tool-timeout",
+                "7"
+            ])
+            .unwrap(),
+            [60, 7]
+        );
+        assert_eq!(
+            timeouts(&["https://x/a", "/m", "--tool-timeout", "120"]).unwrap(),
+            [120]
+        );
+        for bad in ["0", "-1", "abc", "3601", "1.5", ""] {
+            assert!(
+                timeouts(&["/m", s, "a", "https://x/a", "--tool-timeout", bad]).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exclude_tool_is_repeatable_and_scoped_to_its_server() {
+        let args = [
+            "/mount",
+            "--server",
+            "a",
+            "https://x/a",
+            "--exclude-tool",
+            "one",
+            "--exclude-tool",
+            "two",
+            "--server",
+            "b",
+            "https://x/b",
+        ]
+        .map(OsString::from);
+        let (_, servers) = parse_mount(&args).unwrap();
+        assert_eq!(servers[0].exclude_tools, ["one", "two"]);
+        assert!(servers[1].exclude_tools.is_empty());
+        let empty = [
+            "/mount",
+            "--server",
+            "a",
+            "https://x/a",
+            "--exclude-tool",
+            "",
+        ]
+        .map(OsString::from);
+        assert!(parse_mount(&empty).is_err());
     }
 }

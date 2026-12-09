@@ -6,6 +6,7 @@ mod mcp;
 mod search;
 mod session;
 mod stdio;
+mod token;
 mod tool;
 mod tree;
 
@@ -188,6 +189,8 @@ impl Handles {
 struct Backend {
     client: mcp::Client,
     cache: Cache,
+    /// Deadline of one tool call on this server (`--tool-timeout`).
+    tool_timeout: Duration,
 }
 
 /// A frozen MCP namespace with live clients, cached resource reads and open handles.
@@ -220,13 +223,17 @@ impl Vfs {
         } else {
             None
         };
+        // Sessions come back in server order, so the timeouts line up with them.
+        let tool_timeouts: Vec<_> = servers.iter().map(Server::tool_timeout).collect();
         let (tree, sessions) = session::start_servers(servers, helper).await?;
         let backends = sessions
             .0
             .iter()
-            .map(|service| Backend {
+            .zip(tool_timeouts)
+            .map(|(service, tool_timeout)| Backend {
                 client: service.peer().clone(),
                 cache: service.service().clone(),
+                tool_timeout,
             })
             .collect();
         let vfs = Self {
@@ -495,7 +502,7 @@ impl Vfs {
             return Err(FsError::NotTool);
         };
         let backend = &self.backends[node.server];
-        let result = mcp::call(&backend.client, &tool.name, arguments).await;
+        let result = mcp::call(&backend.client, &tool.name, arguments, backend.tool_timeout).await;
         // A failed tool call may also have changed remote state.
         backend.cache.clear();
         Ok(result.unwrap_or_else(|error| ToolOutput {
@@ -535,5 +542,64 @@ mod tests {
         assert!(detached < latest);
         assert_eq!(handles.observed[&ino].modified, latest);
         assert_eq!(handles.observed[&ino].size, 2);
+    }
+
+    fn fixture_args(extra: &[&str]) -> Vec<std::ffi::OsString> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let mut args: Vec<std::ffi::OsString> = ["stdio://", "/mount"].map(Into::into).into();
+        args.extend(extra.iter().map(std::ffi::OsString::from));
+        args.extend([
+            "--".into(),
+            "python3".into(),
+            fixture.into(),
+            "--modern".into(),
+        ]);
+        args
+    }
+
+    async fn read_all(vfs: &Vfs, ino: u64) -> Vec<u8> {
+        let opened = vfs.open(ino).await.unwrap();
+        let bytes = vfs.read(ino, opened.fh, 0, u32::MAX).unwrap();
+        bytes.as_ref().to_vec()
+    }
+
+    #[tokio::test]
+    async fn excluded_tool_cannot_be_looked_up_opened_listed_or_invoked() {
+        let args = fixture_args(&["--exclude-tool", "rpc_error", "--exclude-tool", "lookup"]);
+        let (_, servers) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, Path::new("mcpfs"), None)
+            .await
+            .unwrap();
+        let tools = vfs.lookup(ROOT, OsStr::new("tools")).unwrap().ino;
+        for name in ["rpc_error", "lookup"] {
+            assert_eq!(
+                vfs.lookup(tools, OsStr::new(name)).err(),
+                Some(FsError::NotFound)
+            );
+        }
+        let listed: Vec<_> = vfs
+            .readdir(tools, 0)
+            .unwrap()
+            .map(|entry| entry.name.to_owned())
+            .collect();
+        assert!(
+            !listed.iter().any(|n| n == "rpc_error" || n == "lookup"),
+            "{listed:?}"
+        );
+        // Invocation resolves an inode to its tool, and an excluded tool has no inode.
+        // The kept tools still work end to end through the same path.
+        let kept = vfs.lookup(tools, OsStr::new("do_stuff")).unwrap().ino;
+        let opened = vfs.open(kept).await.unwrap();
+        let output = vfs.invoke(kept, opened.fh, Map::new()).await.unwrap();
+        assert_ne!(output.status, ToolStatus::Error);
+        // The search index is built from the same tree, so it cannot advertise them either.
+        let search = vfs.lookup(ROOT, OsStr::new("search")).unwrap().ino;
+        let script = String::from_utf8(read_all(&vfs, search).await).unwrap();
+        assert!(script.contains("do_stuff"));
+        assert!(
+            !script.contains("rpc_error"),
+            "search index lists an excluded tool"
+        );
+        sessions.shutdown().await.unwrap();
     }
 }

@@ -31,6 +31,7 @@ use crate::cache::{self, Cache, Data, FetchTime, ReadInterests};
 use crate::catalog_budget::CatalogBudget;
 use crate::catalog_result::{LIST_SKILLS, RAW_CATALOG, READ_DIRECTORY};
 use crate::stdio::StdioTransport;
+use crate::token::TokenFile;
 use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
     add_skill_file, component, uri_path,
@@ -41,6 +42,8 @@ const SKILLS: &str = "io.modelcontextprotocol/skills";
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-call deadline for a tool when `--tool-timeout` is not given (upstream's fixed value).
+pub(crate) const DEFAULT_TOOL_TIMEOUT: Duration = REQUEST_TIMEOUT;
 const MAX_MIME_XATTR_BYTES: usize = 64 * 1024;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) type Client = Peer<RoleClient>;
@@ -283,6 +286,7 @@ pub(crate) async fn connect(
     uri: &str,
     command: &[OsString],
     bearer_token: Option<&str>,
+    token_file: Option<&TokenFile>,
     token_envs: &[String],
 ) -> Result<Session> {
     let cache = Cache::default();
@@ -312,13 +316,14 @@ pub(crate) async fn connect(
         "expected an http(s) endpoint or stdio://"
     );
     let mut config = StreamableHttpClientTransportConfig::with_uri(uri.to_owned());
-    if let Some(token) = bearer_token {
+    // A token file is read per request by the HTTP client; the SDK's static header is for env tokens.
+    if let (Some(token), None) = (bearer_token, token_file) {
         config = config.auth_header(token);
     }
     // A lost response must never cause this client to replay a side-effecting tool call.
     config.reinit_on_expired_session = false;
-    let transport =
-        StreamableHttpClientTransport::with_client(crate::http::BoundedHttpClient::new()?, config);
+    let client = crate::http::BoundedHttpClient::new(token_file.cloned().map(Arc::new))?;
+    let transport = StreamableHttpClientTransport::with_client(client, config);
     Ok(timeout(TIMEOUT, cache.serve_with_lifecycle(transport, mode)).await??)
 }
 
@@ -670,6 +675,7 @@ pub(crate) async fn catalog(
     extra: &[String],
     helper: &Path,
     mut paths: Paths,
+    exclude: &[String],
 ) -> Result<Tree> {
     let caps = &client
         .peer_info()
@@ -699,10 +705,24 @@ pub(crate) async fn catalog(
     let directory_read =
         skill_settings.and_then(|settings| settings["directoryRead"].as_bool()) == Some(true);
     add_skills(client, &mut paths, &skills, directory_read).await?;
+    let mut excluded = HashSet::new();
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
+        // A tool that is not projected has no inode, so nothing can open or invoke it:
+        // invocation resolves the inode's tool, never a caller-supplied name.
+        if let Some(rule) = exclude.iter().find(|rule| rule.as_str() == name) {
+            excluded.insert(rule.as_str());
+            continue;
+        }
         let entry = paths.tool_entry(name, &desc, helper)?;
         paths.insert(vec!["tools".into(), component(name)], entry)?;
+    }
+    for rule in exclude
+        .iter()
+        .filter(|rule| !excluded.contains(rule.as_str()))
+    {
+        // A typo would otherwise leave the tool exposed without any sign.
+        eprintln!("mcpfs: --exclude-tool {rule}: the server lists no such tool");
     }
     Tree::build(paths)
 }
@@ -796,11 +816,11 @@ pub(crate) async fn call(
     client: &Client,
     name: &str,
     args: Map<String, Value>,
+    deadline: Duration,
 ) -> Result<ToolOutput> {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-    let ServerResult::CallToolResult(result) = request(client, message, REQUEST_TIMEOUT).await?
-    else {
+    let ServerResult::CallToolResult(result) = request(client, message, deadline).await? else {
         return Err(ServiceError::UnexpectedResponse.into());
     };
     tokio::task::spawn_blocking(move || {
@@ -843,7 +863,9 @@ mod tests {
     #[tokio::test]
     async fn paginated_discovery_admits_entries_and_cursor_together() {
         let command = server_command("--modern");
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, None, &[])
+            .await
+            .unwrap();
         let servers = Paths::for_mount(2, true).unwrap();
         let initial = servers[1].bytes.remaining();
         let entries = list(
@@ -895,12 +917,20 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let (_server, _lines, uri) = http_fixture(&[]).await;
-            let service = connect(&uri, &[], None, &[]).await.unwrap();
-            let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
+            let service = connect(&uri, &[], None, None, &[]).await.unwrap();
+            let tree = catalog(
+                service.peer(),
+                &[],
+                Path::new("mcpfs"),
+                Paths::default(),
+                &[],
+            )
+            .await
+            .unwrap();
+            assert!(tree.node(ROOT).unwrap().child("tools").is_some());
+            let result = call(service.peer(), "do_stuff", Map::new(), DEFAULT_TOOL_TIMEOUT)
                 .await
                 .unwrap();
-            assert!(tree.node(ROOT).unwrap().child("tools").is_some());
-            let result = call(service.peer(), "do_stuff", Map::new()).await.unwrap();
             assert_eq!(result.status, ToolStatus::Json);
             assert_eq!(result.bytes, b"{}");
             service.cancel().await.unwrap();
@@ -910,7 +940,9 @@ mod tests {
     #[tokio::test]
     async fn catalog_extensions_preserve_metadata_over_stdio() {
         let command = server_command("--extension-meta");
-        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let service = connect("stdio://", &command, None, None, &[])
+            .await
+            .unwrap();
         check_extension_discovery(service).await;
     }
 
@@ -922,14 +954,14 @@ mod tests {
             &["--extension-meta", "--resume-extension"],
         ] {
             let (_server, _lines, uri) = http_fixture(args).await;
-            let service = connect(&uri, &[], None, &[]).await.unwrap();
+            let service = connect(&uri, &[], None, None, &[]).await.unwrap();
             check_extension_discovery(service).await;
         }
     }
 
     async fn check_extension_discovery(service: Session) {
         let client = service.peer();
-        let tree = catalog(client, &[], Path::new("mcpfs"), Paths::default())
+        let tree = catalog(client, &[], Path::new("mcpfs"), Paths::default(), &[])
             .await
             .unwrap();
         let skill_file = |parts: &[&str]| {
@@ -972,7 +1004,7 @@ mod tests {
                 .max_concurrent_requests(1)
                 .reinit_on_expired_session(false);
             let transport = StreamableHttpClientTransport::with_client(
-                crate::http::BoundedHttpClient::new().unwrap(),
+                crate::http::BoundedHttpClient::new(None).unwrap(),
                 config,
             );
             let service = Cache::default()
@@ -981,7 +1013,7 @@ mod tests {
                 .unwrap();
             let client = service.peer();
             let stalled = timeout(Duration::from_secs(10), lines.next_line());
-            let (result, marker) = tokio::join!(call(client, "do_stuff", Map::new()), stalled);
+            let (result, marker) = tokio::join!(call(client, "do_stuff", Map::new(), DEFAULT_TOOL_TIMEOUT), stalled);
             assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
             let Err(error) = result else {
                 panic!("expected the tool call to time out");
@@ -991,7 +1023,7 @@ mod tests {
             );
 
             // The fixture is still holding the first POST before its headers.
-            let result = call(client, "lookup", Map::new()).await.unwrap();
+            let result = call(client, "lookup", Map::new(), DEFAULT_TOOL_TIMEOUT).await.unwrap();
             assert_eq!(result.bytes, b"{}");
             service.cancel().await.unwrap();
         });
@@ -1022,7 +1054,9 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         for scheme in ["sse+http", "sse+https"] {
             let uri = format!("{scheme}://127.0.0.1:0/sse");
-            let error = rt.block_on(connect(&uri, &[], None, &[])).unwrap_err();
+            let error = rt
+                .block_on(connect(&uri, &[], None, None, &[]))
+                .unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "expected an http(s) endpoint or stdio://"
@@ -1049,12 +1083,18 @@ mod tests {
                     vec!["resources", "tools"],
                 ),
             ] {
-                let service = connect("stdio://", &server_command(mode), None, &[])
+                let service = connect("stdio://", &server_command(mode), None, None, &[])
                     .await
                     .unwrap();
-                let tree = catalog(service.peer(), &extra, Path::new("mcpfs"), Paths::default())
-                    .await
-                    .unwrap();
+                let tree = catalog(
+                    service.peer(),
+                    &extra,
+                    Path::new("mcpfs"),
+                    Paths::default(),
+                    &[],
+                )
+                .await
+                .unwrap();
                 let root = tree.node(ROOT).unwrap();
                 assert_eq!(
                     root.children
@@ -1073,7 +1113,7 @@ mod tests {
     fn dynamic_skill_directory_preserves_nested_manifest() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let service = connect("stdio://", &server_command("--modern"), None, &[])
+            let service = connect("stdio://", &server_command("--modern"), None, None, &[])
                 .await
                 .unwrap();
             let client = service.peer();
@@ -1116,7 +1156,7 @@ mod tests {
 
     #[tokio::test]
     async fn equivalent_manifest_rows_project_each_file_once() {
-        let service = connect("stdio://", &server_command("--modern"), None, &[])
+        let service = connect("stdio://", &server_command("--modern"), None, None, &[])
             .await
             .unwrap();
         let uri = "repo://manual/SKILL.md";
@@ -1194,10 +1234,16 @@ mod tests {
         rt.block_on(async {
             for mode in ["--modern", "--legacy", "--corrupt"] {
                 let cmd = server_command(mode);
-                let service = connect("stdio://", &cmd, None, &[]).await.unwrap();
-                let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
-                    .await
-                    .unwrap();
+                let service = connect("stdio://", &cmd, None, None, &[]).await.unwrap();
+                let tree = catalog(
+                    service.peer(),
+                    &[],
+                    Path::new("mcpfs"),
+                    Paths::default(),
+                    &[],
+                )
+                .await
+                .unwrap();
                 let mut node = tree.node(ROOT).unwrap();
                 for part in ["skills", "org", "demo", "SKILL.md"] {
                     node = tree.node(node.child(part).unwrap()).unwrap();
@@ -1214,5 +1260,64 @@ mod tests {
                 service.cancel().await.unwrap();
             }
         });
+    }
+
+    #[test]
+    fn tool_call_deadline_is_the_one_passed_in() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_server, _lines, uri) = http_fixture(&["--stall-post"]).await;
+            let config = StreamableHttpClientTransportConfig::with_uri(uri)
+                .max_concurrent_requests(1)
+                .reinit_on_expired_session(false);
+            let transport = StreamableHttpClientTransport::with_client(
+                crate::http::BoundedHttpClient::new(None).unwrap(),
+                config,
+            );
+            let service = Cache::default()
+                .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize)
+                .await
+                .unwrap();
+            let deadline = Duration::from_millis(700);
+            let started = Instant::now();
+            let error = call(service.peer(), "do_stuff", Map::new(), deadline)
+                .await
+                .err()
+                .expect("the stalled call must time out");
+            assert!(
+                matches!(error.downcast_ref::<ServiceError>(), Some(ServiceError::Timeout { timeout }) if *timeout == deadline),
+                "{error:#}"
+            );
+            assert!(started.elapsed() < DEFAULT_TOOL_TIMEOUT, "the 5 s default was used");
+            service.cancel().await.unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn excluded_tools_are_not_projected() {
+        let service = connect("stdio://", &server_command("--modern"), None, None, &[])
+            .await
+            .unwrap();
+        let exclude = ["rpc_error".to_owned(), "no_such_tool".to_owned()];
+        let tree = catalog(
+            service.peer(),
+            &[],
+            Path::new("mcpfs"),
+            Paths::default(),
+            &exclude,
+        )
+        .await
+        .unwrap();
+        let tools = tree
+            .node(tree.node(ROOT).unwrap().child("tools").unwrap())
+            .unwrap();
+        assert!(
+            tools.child("rpc_error").is_none(),
+            "excluded tool is projected"
+        );
+        for kept in ["do_stuff", "lookup", "fail", "result_format"] {
+            assert!(tools.child(kept).is_some(), "{kept} was dropped");
+        }
+        service.cancel().await.unwrap();
     }
 }

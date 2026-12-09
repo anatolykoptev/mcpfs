@@ -73,6 +73,20 @@ Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bear
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
 
+### Hardening options
+
+Per named server (the single-server form accepts the same options):
+
+- `--bearer-token-file PATH` reads the bearer token from a file on every request, so a rotated token needs no remount. The file must be a regular file owned by the running user with no group or world bits (`0600`), at most 16 KiB; one trailing newline is trimmed. Errors name the path, never the contents. Prefer it to `--bearer-token-env`, which keeps the token in the process environment where child processes inherit it and `/proc/PID/environ` shows it. The two options are mutually exclusive.
+- `--tool-timeout SECS` bounds one tool call (default 5, whole seconds 1 to 3600). Before the first `--server` it is the default for every server; after a server's URI it overrides that server. Resource reads keep their own 5 second bound.
+- `--exclude-tool NAME` (repeatable) keeps a tool out of the mount: it is not listed, not in the search index and has no inode, so it cannot be opened or invoked. A name the server does not list is reported on stderr.
+
+```bash
+target/release/mcpfs-fusefs mount /tmp/mcp --tool-timeout 120 \
+  --server tools https://example.com/mcp --bearer-token-file ~/.config/mcp-auth/example \
+    --exclude-tool write_something
+```
+
 ## Serve a virtio-fs share
 
 Install the `mcpfs` binary and Bash inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.
