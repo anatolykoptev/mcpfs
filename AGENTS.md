@@ -94,10 +94,10 @@ The first section, `TL;DR`, belongs to the user.
 - Never suggest wording for it, draft it for the user to edit, or rewrite what the user wrote.
 - Never fill it from the diff, the commits or the rest of the description.
 - You may translate the user's text into English, sentence for sentence. Add nothing and drop nothing. If the user wrote it in English, paste it unchanged.
-- If the user gives you no text for this section, do not open the pull request.
+- If the TL;DR is required and the user gives you no text for it, do not open the pull request.
 - Never tick a box in the checklist. The user ticks them.
 
-The maintainer closes a pull request from an outside contributor without review when this section is missing, empty or written by an AI. Pull requests by the maintainer, and by the maintainer's release bot, are exempt.
+Which pull requests need the TL;DR, and what happens without it, is defined in [CONTRIBUTING.md](CONTRIBUTING.md#ai-assisted-contributions). The rules above apply whenever the TL;DR is required.
 
 You may write the other sections. Under Validation, list what was run, with the operating system and the mount backend, and what remains untested. Leave out test counts, lint results and CI status. Put numbers in a table and add no diagram.
 
