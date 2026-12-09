@@ -1,30 +1,21 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
-#[cfg(target_os = "linux")]
 mod fs;
 
-use std::process::ExitCode;
+use anyhow::{Context, Result, ensure};
+use fuser::MountOption;
+use mcpfs_vfs::{MountOptions, ToolForm, Vfs, parse_mount};
+use std::ffi::{CString, OsStr, OsString};
+use std::path::{Path, PathBuf};
+use tokio::runtime::Runtime;
 
-#[cfg(target_os = "linux")]
-use {
-    anyhow::{Context, Result, ensure},
-    fuser::MountOption,
-    mcpfs_vfs::{MountOptions, ToolForm, Vfs, parse_mount},
-    std::ffi::{CString, OsStr, OsString},
-    std::path::{Path, PathBuf},
-    tokio::runtime::Runtime,
-};
-
-#[cfg(target_os = "linux")]
 const SYNOPSIS: &str = "\
-mcpfs-fusefs mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-file PATH | --bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]
-mcpfs-fusefs mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-file PATH | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]...";
+mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-file PATH | --bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]
+mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-file PATH | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]...";
 
-#[cfg(target_os = "linux")]
 fn usage() -> String {
     format!("{SYNOPSIS}\n\n{}", mcpfs_vfs::MOUNT_OPTIONS_HELP)
 }
 
-#[cfg(target_os = "linux")]
 fn executable_interpreter(path: &Path) -> bool {
     let bytes = path.as_os_str().as_encoded_bytes();
     // The kernel reads 256 bytes and uses spaces and tabs as separators.
@@ -43,7 +34,6 @@ fn executable_interpreter(path: &Path) -> bool {
     unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
 }
 
-#[cfg(target_os = "linux")]
 fn resolve_bash(default: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
     if executable_interpreter(default) {
         return Some(default.into());
@@ -54,7 +44,6 @@ fn resolve_bash(default: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
         .find(|candidate| executable_interpreter(candidate))
 }
 
-#[cfg(target_os = "linux")]
 fn mount(args: &[OsString]) -> Result<bool> {
     let (mountpoint, servers, request_timeout) = parse_mount(args)?;
     ensure!(
@@ -91,8 +80,8 @@ fn mount(args: &[OsString]) -> Result<bool> {
     Ok(true)
 }
 
-#[cfg(target_os = "linux")]
-fn run() -> Result<bool> {
+/// Mount on Linux through FUSE, or serve a tool-helper command (`invoke`, `search`).
+pub fn run() -> Result<bool> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let help = |flag: &OsString| flag == "--help" || flag == "-h";
     match args.as_slice() {
@@ -109,28 +98,7 @@ fn run() -> Result<bool> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn main() -> ExitCode {
-    use std::io::Write;
-
-    match run() {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
-        Err(e) => {
-            // As a tool helper, stderr may share a pipe with stdout that the reader has closed.
-            let _ = writeln!(std::io::stderr().lock(), "mcpfs-fusefs: {e:#}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn main() -> ExitCode {
-    eprintln!("mcpfs-fusefs: Linux only");
-    ExitCode::FAILURE
-}
-
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;

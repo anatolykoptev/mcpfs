@@ -14,8 +14,25 @@ mod stop_pipe;
 
 use std::process::ExitCode;
 
-#[cfg(windows)]
+/// `--version` as the only argument prints the package version on every OS.
+fn print_version_if_asked() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--version") && args.next().is_none() {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return true;
+    }
+    false
+}
+
 fn main() -> ExitCode {
+    if print_version_if_asked() {
+        return ExitCode::SUCCESS;
+    }
+    mount()
+}
+
+#[cfg(windows)]
+fn mount() -> ExitCode {
     if diagnostics::install().is_err() {
         return ExitCode::FAILURE;
     }
@@ -29,7 +46,7 @@ fn main() -> ExitCode {
 }
 
 #[cfg(target_os = "macos")]
-fn main() -> ExitCode {
+fn mount() -> ExitCode {
     match mcpmount::run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -39,8 +56,23 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn main() -> ExitCode {
-    eprintln!("mcpmount: this release mounts on Windows and macOS; on Linux use mcpfs-fusefs");
+#[cfg(target_os = "linux")]
+fn mount() -> ExitCode {
+    use std::io::Write;
+
+    match mcpmount::run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            // As a tool helper, stderr may share a pipe with stdout that the reader has closed.
+            let _ = writeln!(std::io::stderr().lock(), "mcpmount: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn mount() -> ExitCode {
+    eprintln!("mcpmount: supported on Linux, macOS and Windows");
     ExitCode::FAILURE
 }

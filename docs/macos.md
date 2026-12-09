@@ -6,7 +6,7 @@ On macOS mcpmount uses the NFS client built into the system. `mcpmount` serves a
 
 | Piece | Linux | macOS |
 | --- | --- | --- |
-| Filesystem adapter | `mcpfs-fusefs`, `mcpfs-virtiofs` | `mcpmount` (crate `mcpmount/`) serving NFSv3 to the system client |
+| Filesystem adapter | `mcpmount`, `mcpfs-virtiofs` | `mcpmount` (crate `mcpmount/`) serving NFSv3 to the system client |
 | Tool file | Bash script that calls the helper | the same Bash script |
 | Tool invocation | `ioctl` APPEND / RUN / NEXT on the opened script | lookups and reads under the hidden `.~call` directory of the same mount |
 | Helper | `mcpfs` helper, or the adapter binary itself | `mcpfs`, located next to `mcpmount` |

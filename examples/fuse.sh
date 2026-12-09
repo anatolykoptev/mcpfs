@@ -22,7 +22,7 @@ run_fuse_demo() (
         printf 'This demo needs read and write access to /dev/fuse.\n' >&2
         return 1
     fi
-    driver=$(build_demo_binary mcpfs-fusefs)
+    driver=$(build_demo_binary mcpmount)
     work=$(mktemp -d)
     mount=$work/mcp
     mkdir "$mount"

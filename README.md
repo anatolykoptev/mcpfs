@@ -118,7 +118,7 @@ From the repository root on Linux, build the binaries with Rust and Cargo. The T
 cargo build --workspace --locked --release
 ```
 
-The binaries are `target/release/mcpfs-fusefs` (local mounts), `target/release/mcpfs-virtiofs` (VM backend), and `target/release/mcpfs` (guest helper). The workspace also builds `mcpmount`, which mounts on Windows and macOS and on Linux points to `mcpfs-fusefs`.
+The binaries are `target/release/mcpmount` (local mounts on Linux, macOS and Windows), `target/release/mcpfs-virtiofs` (VM backend, Linux), and `target/release/mcpfs` (guest helper).
 
 ## Examples
 
@@ -139,7 +139,7 @@ Run these commands from the repository root on Linux. For an unprivileged mount,
 
 ```bash
 mkdir -p /tmp/openai-docs
-target/release/mcpfs-fusefs mount https://developers.openai.com/mcp /tmp/openai-docs
+target/release/mcpmount mount https://developers.openai.com/mcp /tmp/openai-docs
 ```
 
 The mount runs in the foreground. In another terminal, read the tool's manual, run a search, and unmount it.
@@ -170,7 +170,7 @@ Use an `https://` endpoint whenever you supply a bearer token, whether through `
 
 ```bash
 mkdir -p /tmp/mcp
-target/release/mcpfs-fusefs mount /tmp/mcp \
+target/release/mcpmount mount /tmp/mcp \
   --server docs https://developers.openai.com/mcp \
   --server local stdio:// --command /path/to/mcp-server
 ```
@@ -248,11 +248,10 @@ For a resource whose size is learned on open, guest programs that use `sendfile`
 ## Crates
 
 - `mcpfs` provides the common tool and search commands and the helper binary for guests.
-- `mcpfs-fusefs` adapts the VFS to a local Linux FUSE mount.
 - `mcpfs-virtiofs` adapts the VFS to guest filesystem requests on vhost-user queues.
 - `mcpfs-vfs` owns MCP sessions, the namespace, resource and skill caches, open file handles, and tool result selection.
 - `mcpfs-ioctl` maps the VFS to the Linux tool invocation ABI used by both adapters, to the DeviceIoControl ABI on Windows, and to the lookup-based call channel on macOS.
-- `mcpmount` (directory `mcpmount/`) adapts the VFS to a WinFsp mount on Windows and to an NFS mount on macOS.
+- `mcpmount` (directory `mcpmount/`) adapts the VFS to a FUSE mount on Linux, a WinFsp mount on Windows and an NFS mount on macOS.
 
 ## Files and names
 
@@ -365,7 +364,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 The virtio-fs integration test sends filesystem operations and a tool invocation through shared guest memory and real vhost-user queues. It runs without a VM. Run the live FUSE test separately on a host with `/dev/fuse` and `fusermount3`.
 
 ```bash
-cargo test --locked -p mcpfs-fusefs --test linux_mount -- --ignored
+cargo test --locked -p mcpmount --test linux_mount -- --ignored
 ```
 
 On Windows, the same workspace commands run the portable tests. The live WinFsp tests need the WinFsp runtime, Python 3.11 through the `py` launcher, Git for Windows in `C:\Program Files\Git`, and a free drive letter from `M:` to `Z:`. Before the first mount they build `mcpfs.exe` and put it next to the adapter.
@@ -407,7 +406,7 @@ Shared code, which also changes Linux:
 - The request deadline also covers sending the request. A tool call, resource read or subscription returns at the deadline even when a stdio server stops reading its input. If the client has already queued a tool call or resource read, a timeout tries to send its cancellation in the background for up to 2 seconds.
 - Startup handles a `server/discover` reply that arrives after the fallback to `initialize`. Only stdio reuses it to finish the handshake, as described in [Mount multiple servers](#mount-multiple-servers). When connection negotiation fails, a late `server/discover` error is added to its diagnostic, and closing the failed connection takes at most 3 seconds.
 - Stopping a stdio server allows 3 seconds in total for closing its transport and for the process to exit, then kills the process. Upstream waits for the transport to close without a time limit.
-- `search --help` reports a failed write to stdout as an error instead of panicking. Diagnostics from the shared VFS core ignore a closed stderr. The FUSE and virtio-fs adapters print as upstream, except that `mcpfs-fusefs`, like `mcpfs`, ignores a closed stderr when it prints the error it exits with.
+- `search --help` reports a failed write to stdout as an error instead of panicking. Diagnostics from the shared VFS core ignore a closed stderr. The FUSE and virtio-fs adapters print as upstream, except that `mcpmount` on Linux, like `mcpfs`, ignores a closed stderr when it prints the error it exits with.
 - A server that declares the skills extension with empty settings mounts with `directoryRead` treated as false. Upstream panics during discovery.
 - `.gitattributes` checks out text files with LF line endings, so the bash scripts also work from a Windows checkout.
 - A resource read or tool call whose caller stops waiting, for example after an interrupted read, is cancelled as after a timeout. No cancellation is sent if the response has already arrived. The resource cache forgets a read that all its callers abandoned.
@@ -431,7 +430,7 @@ Shared code, which also changes Linux:
 
 Linux adapters, scripts and examples:
 
-- `mcpfs-fusefs mount --help`, `scripts/mount --help` and `scripts/unmount --help` print usage without mounting or unmounting. `mcpmount unmount --help` does the same on Windows and macOS. From [openai/mcpfs#5](https://github.com/openai/mcpfs/pull/5) and [openai/mcpfs#12](https://github.com/openai/mcpfs/pull/12).
+- `mcpmount mount --help`, `scripts/mount --help` and `scripts/unmount --help` print usage without mounting or unmounting. `mcpmount unmount --help` does the same on Windows and macOS. From [openai/mcpfs#5](https://github.com/openai/mcpfs/pull/5) and [openai/mcpfs#12](https://github.com/openai/mcpfs/pull/12).
 - A local FUSE mount writes the Bash it found at mount time into the tool scripts' first line, so tools also work on systems without `/bin/bash`, such as NixOS. It uses `/bin/bash` when that exists and otherwise the first `bash` on `PATH`. If it finds neither, the mount still starts and scripts keep `/bin/bash`. virtio-fs scripts keep `/bin/bash`. From [openai/mcpfs#32](https://github.com/openai/mcpfs/pull/32), for [openai/mcpfs#30](https://github.com/openai/mcpfs/issues/30).
 - `mcpfs-virtiofs` names the option whose value is missing in `--uid` and `--gid` errors, and accepts tool ioctls from 32-bit guests that set the compat flag. From [openai/mcpfs#7](https://github.com/openai/mcpfs/pull/7) and [openai/mcpfs#8](https://github.com/openai/mcpfs/pull/8).
 - The QEMU demos use `-cpu max` and 1 GiB of memory. The FUSE demo checks its prerequisites before building, and the Cargo demo targets fail when their executable is missing or ambiguous. From [openai/mcpfs#28](https://github.com/openai/mcpfs/pull/28), for [openai/mcpfs#27](https://github.com/openai/mcpfs/issues/27), [openai/mcpfs#10](https://github.com/openai/mcpfs/pull/10) and [openai/mcpfs#11](https://github.com/openai/mcpfs/pull/11).

@@ -12,7 +12,7 @@ fn mounted_filesystem() -> Result<()> {
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
     let status = Command::new("python3")
         .arg(package.join("tests/mounted.py"))
-        .arg(env!("CARGO_BIN_EXE_mcpfs-fusefs"))
+        .arg(env!("CARGO_BIN_EXE_mcpmount"))
         .arg("python3")
         .arg(package.join("../tests/mcp_server.py"))
         .status()?;

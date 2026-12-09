@@ -1,6 +1,6 @@
 # Modified in mcpmount, a project based on openai/mcpfs.
 [workspace]
-members = ["fusefs", "ioctl", "mcpmount", "vfs", "virtiofs"]
+members = ["ioctl", "mcpmount", "vfs", "virtiofs"]
 exclude = ["third_party/nfs3_server"]
 resolver = "3"
 

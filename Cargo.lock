@@ -844,20 +844,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mcpfs-fusefs"
-version = "0.3.2"
-dependencies = [
- "anyhow",
- "fuser",
- "libc",
- "mcpfs",
- "mcpfs-ioctl",
- "mcpfs-vfs",
- "nix 0.29.0",
- "tokio",
-]
-
-[[package]]
 name = "mcpfs-ioctl"
 version = "0.3.2"
 dependencies = [
@@ -920,10 +906,13 @@ name = "mcpmount"
 version = "0.3.2"
 dependencies = [
  "anyhow",
+ "fuser",
  "libc",
+ "mcpfs",
  "mcpfs-ioctl",
  "mcpfs-vfs",
  "nfs3_server",
+ "nix 0.29.0",
  "serde_json",
  "tempfile",
  "tokio",
