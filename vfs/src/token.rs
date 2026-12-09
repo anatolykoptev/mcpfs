@@ -1,8 +1,8 @@
 //! Bearer tokens read from a file, so the secret never sits in the daemon's environment.
 
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -32,8 +32,13 @@ impl TokenFile {
     /// user, or is accessible to the group or to others. Errors name the path, never the contents.
     pub(crate) fn read(&self) -> Result<Zeroizing<String>> {
         let path = self.path.display();
-        let mut file =
-            File::open(&self.path).with_context(|| format!("opening bearer token file {path}"))?;
+        // O_NONBLOCK: opening a FIFO with no writer must fail the type check below, not block
+        // forever in a thread nothing can cancel. It has no effect on a regular file.
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&self.path)
+            .with_context(|| format!("opening bearer token file {path}"))?;
         // Check the opened descriptor, not the path: the file cannot change between check and read.
         let meta = file
             .metadata()
@@ -57,8 +62,9 @@ impl TokenFile {
             meta.len() <= MAX_TOKEN_FILE,
             "bearer token file {path} is larger than {MAX_TOKEN_FILE} bytes"
         );
-        // Reserve the final size up front: a growing Vec would leave unzeroed copies behind.
-        let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize + 1));
+        // Reserve the cap up front and never read past it, so a file that grows after the
+        // fstat cannot make the Vec reallocate and leave an unzeroed copy behind.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_TOKEN_FILE as usize + 1));
         file.by_ref()
             .take(MAX_TOKEN_FILE + 1)
             .read_to_end(&mut bytes)
@@ -167,5 +173,40 @@ mod tests {
         assert_eq!(&**file.read().unwrap(), "old");
         write(d.path(), "t", b"new\n", 0o600);
         assert_eq!(&**file.read().unwrap(), "new");
+    }
+
+    #[test]
+    fn a_fifo_without_a_writer_is_refused_fast_naming_the_path() {
+        let d = dir();
+        let path = d.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (send, receive) = std::sync::mpsc::channel();
+        let file = TokenFile::new(&path);
+        std::thread::spawn(move || {
+            let _ = send.send(file.read().map(drop).map_err(|e| format!("{e:#}")));
+        });
+        let error = receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("reading a FIFO token file blocked")
+            .unwrap_err();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn a_file_over_the_cap_is_refused() {
+        let d = dir();
+        let big = vec![b'a'; MAX_TOKEN_FILE as usize + 1];
+        let error = format!(
+            "{:#}",
+            write(d.path(), "big", &big, 0o600).read().unwrap_err()
+        );
+        assert!(error.contains("larger than"), "{error}");
     }
 }
