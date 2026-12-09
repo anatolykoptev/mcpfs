@@ -19,7 +19,7 @@ use rmcp::transport::streamable_http_client::{
 use sse_stream::SseStream;
 
 use crate::catalog_result::{CatalogRequests, RawMessage};
-use crate::credential::TokenCommand;
+use crate::credential::TokenSource;
 
 // Match the SDK's stdio frame and SSE event limits.
 pub(crate) const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -33,11 +33,11 @@ type PostResponse = StreamableHttpPostResponse;
 pub(crate) struct BoundedHttpClient {
     client: reqwest::Client,
     catalog: Arc<CatalogRequests>,
-    token_command: Option<Arc<TokenCommand>>,
+    token_source: Option<Arc<TokenSource>>,
 }
 
 impl BoundedHttpClient {
-    pub(crate) fn new(token_command: Option<TokenCommand>) -> Result<Self, reqwest::Error> {
+    pub(crate) fn new(token_source: Option<TokenSource>) -> Result<Self, reqwest::Error> {
         Ok(Self {
             client: reqwest::Client::builder()
                 // Match the SDK's defaults. Redirects can disclose caller-supplied headers.
@@ -45,13 +45,23 @@ impl BoundedHttpClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             catalog: Arc::default(),
-            token_command: token_command.map(Arc::new),
+            token_source: token_source.map(Arc::new),
         })
     }
 
     async fn send(&self, request: RequestBuilder) -> Result<Response, HttpError> {
-        let Some(command) = &self.token_command else {
-            return Ok(request.send().await?);
+        let command = match self.token_source.as_deref() {
+            None => return Ok(request.send().await?),
+            #[cfg(unix)]
+            Some(TokenSource::File(file)) => {
+                // Read per request: a rotated token needs no remount, and a 401 needs no
+                // retry here because the next request reads the file again.
+                let token = file
+                    .read()
+                    .map_err(|error| HttpError::Io(io::Error::other(format!("{error:#}"))))?;
+                return Ok(request.bearer_auth(token.as_str()).send().await?);
+            }
+            Some(TokenSource::Command(command)) => command,
         };
         let retry = request.try_clone().ok_or_else(|| {
             HttpError::Io(io::Error::other("could not prepare retryable HTTP request"))
@@ -135,7 +145,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         max_event_size: usize,
     ) -> Result<BoxedSseResponse, HttpError> {
         let max_event_size = max_event_size.min(MAX_BODY);
-        if self.token_command.is_none() {
+        if self.token_source.is_none() {
             let stream = self
                 .client
                 .get_stream_with_max_sse_event_size(
@@ -192,7 +202,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         auth_token: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), HttpError> {
-        if self.token_command.is_none() {
+        if self.token_source.is_none() {
             return self
                 .client
                 .delete_session(uri, session_id, auth_token, headers)
@@ -255,7 +265,10 @@ impl StreamableHttpClient for BoundedHttpClient {
             .client
             .post(uri.as_ref())
             .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
-        if let Some(token) = auth_token {
+        // A per-request token source supplies the header in `send`; a second one would duplicate it.
+        if self.token_source.is_none()
+            && let Some(token) = auth_token
+        {
             request = request.bearer_auth(token);
         }
         request = custom_headers(request, headers)?;
@@ -516,6 +529,10 @@ fn bounded_sse(response: Response, limit: usize) -> BoxedSseResponse {
 mod tests {
     use std::time::Duration;
 
+    use crate::credential::TokenCommand;
+    #[cfg(unix)]
+    use crate::token::TokenFile;
+
     use rmcp::model::{
         CustomRequest, DiscoverRequest, PingRequest, RequestId, ServerNotification, ServerResult,
     };
@@ -558,8 +575,11 @@ mod tests {
             dir.path(),
             "from pathlib import Path\nprint(Path(__file__).with_name('token').read_text())\n",
         );
-        let client =
-            BoundedHttpClient::new(Some(TokenCommand::new(helper, Arc::default()))).unwrap();
+        let client = BoundedHttpClient::new(Some(TokenSource::Command(TokenCommand::new(
+            helper,
+            Arc::default(),
+        ))))
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = StreamableHttpClientTransportConfig::with_uri(format!(
             "http://{}",
@@ -634,8 +654,11 @@ mod tests {
     async fn limits_server_retry_on_post_and_both_get_paths() {
         let dir = tempfile::tempdir().unwrap();
         let helper = crate::helper_process::python_helper(dir.path(), "print('fixture-token')\n");
-        let helper_client =
-            BoundedHttpClient::new(Some(TokenCommand::new(helper, Arc::default()))).unwrap();
+        let helper_client = BoundedHttpClient::new(Some(TokenSource::Command(TokenCommand::new(
+            helper,
+            Arc::default(),
+        ))))
+        .unwrap();
         let static_client = BoundedHttpClient::new(None).unwrap();
         let response = sse_response("retry: 0\n\nretry: 250\n\nretry: 1250\n\ndata: example\n\n");
 
@@ -903,5 +926,117 @@ mod tests {
         bytes.observe(b"data: 1\r", 8).unwrap();
         bytes.observe(b"\n\r\ndata: 2\n", 8).unwrap();
         assert!(bytes.observe(b"x", 8).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bearer_token_file_is_read_per_request_so_rotation_needs_no_remount() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let write = |body: &str| {
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write("first-token\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Arc<str> = format!("http://{}", listener.local_addr().unwrap()).into();
+        // Answer each POST with 202 and report the Authorization header it carried.
+        let serve = async {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut auth = None;
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if lower.starts_with("authorization:") {
+                        assert!(auth.is_none(), "duplicate Authorization header");
+                        auth = Some(line.split_once(':').unwrap().1.trim().to_owned());
+                    }
+                }
+                let mut body = vec![0; length];
+                tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body)
+                    .await
+                    .unwrap();
+                socket
+                    .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                seen.push(auth);
+            }
+            seen
+        };
+        let client =
+            BoundedHttpClient::new(Some(TokenSource::File(TokenFile::new(&path)))).unwrap();
+        let send = async {
+            let ping = || {
+                ClientJsonRpcMessage::request(
+                    ClientRequest::PingRequest(PingRequest::default()),
+                    RequestId::Number(1),
+                )
+            };
+            // The SDK-supplied token is ignored in favour of the file.
+            client
+                .post_message(
+                    url.clone(),
+                    ping(),
+                    None,
+                    Some("sdk-token".into()),
+                    HashMap::new(),
+                )
+                .await
+                .unwrap();
+            write("rotated-token");
+            client
+                .post_message(url.clone(), ping(), None, None, HashMap::new())
+                .await
+                .unwrap();
+        };
+        let (seen, ()) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, send) })
+                .await
+                .unwrap();
+        assert_eq!(
+            seen,
+            [
+                Some("Bearer first-token".to_owned()),
+                Some("Bearer rotated-token".to_owned())
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unreadable_token_file_fails_the_request_without_leaking() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "hunter2hunter2").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Nothing listens on this port: only the token check can produce the error below.
+        let url: Arc<str> = "http://127.0.0.1:1".into();
+        let client =
+            BoundedHttpClient::new(Some(TokenSource::File(TokenFile::new(&path)))).unwrap();
+        let message = ClientJsonRpcMessage::request(
+            ClientRequest::PingRequest(PingRequest::default()),
+            RequestId::Number(1),
+        );
+        let error = client
+            .post_message(url, message, None, None, HashMap::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("group- or world-accessible"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
     }
 }

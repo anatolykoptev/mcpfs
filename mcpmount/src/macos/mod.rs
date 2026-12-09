@@ -20,9 +20,9 @@ use self::nfs::{Adapter, NfsAdapter};
 use self::system::{MountSource, Mountpoint, RuntimeDir, Signals};
 
 const USAGE: &str = "\
-mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [TOOL FILTERS]
+mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] URI MOUNTPOINT [--resource URI]... [--bearer-token-file PATH | --bearer-token-command PROGRAM] [TOOL FILTERS]
 mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] stdio:// MOUNTPOINT [OPTIONS] [TOOL FILTERS] -- PROGRAM [ARGS...]
-mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--server NAME URI ...]...
+mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-file PATH | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--server NAME URI ...]...
 mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] MOUNTPOINT --server NAME stdio:// [OPTIONS] [TOOL FILTERS] --command PROGRAM [ARGS...]
 mcpmount unmount PID
 
@@ -32,6 +32,9 @@ The mount runs in the foreground. Press Ctrl+C, use unmount PID, or run umount M
 Within a named server's options it overrides the mount default for that server.
 --policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
 --policy-timeout SECONDS sets its time limit, up to 300 seconds (default 5).
+--bearer-token-file PATH reads the token from a file (mode 0600, owned by the running user) on every
+request, so a rotated token needs no remount. Prefer it to --bearer-token-env: an environment variable
+is inherited by every child process and readable through /proc/PID/environ.
 Tool filters per server: [--allow-tool PATTERN]... [--deny-tool PATTERN]... [--read-only-tools]
 In a named mount, --command consumes arguments up to the next --server.";
 

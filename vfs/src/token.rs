@@ -136,11 +136,11 @@ mod tests {
 
     #[test]
     fn refuses_a_file_owned_by_someone_else() {
-        // /etc/hostname is root-owned, so anyone else must be refused on ownership first.
+        // /etc/hosts is root-owned (and present on Linux and macOS), so anyone else must be refused on ownership first.
         if nix::unistd::geteuid().is_root() {
             return;
         }
-        let error = TokenFile::new("/etc/hostname").read().unwrap_err();
+        let error = TokenFile::new("/etc/hosts").read().unwrap_err();
         assert!(format!("{error:#}").contains("owned by uid"), "{error:#}");
     }
 

@@ -16,6 +16,15 @@ const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) enum Auth<'a> {
     Static(&'a str),
+    #[cfg(unix)]
+    File(crate::token::TokenFile),
+    Command(TokenCommand),
+}
+
+/// A bearer token fetched for every request instead of fixed at connect time.
+pub(crate) enum TokenSource {
+    #[cfg(unix)]
+    File(crate::token::TokenFile),
     Command(TokenCommand),
 }
 

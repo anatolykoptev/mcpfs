@@ -392,18 +392,24 @@ pub(crate) async fn connect(
         // A legacy discovery rejection may carry a JSON-RPC error even without
         // a JSON content type. Allow the same bounded body as for a JSON reply.
         .max_error_response_size(crate::http::MAX_BODY);
-    let token_command = match auth {
+    let token_source = match auth {
         Some(crate::credential::Auth::Static(token)) => {
             config = config.auth_header(token);
             None
         }
-        Some(crate::credential::Auth::Command(command)) => Some(command),
+        #[cfg(unix)]
+        Some(crate::credential::Auth::File(file)) => {
+            Some(crate::credential::TokenSource::File(file))
+        }
+        Some(crate::credential::Auth::Command(command)) => {
+            Some(crate::credential::TokenSource::Command(command))
+        }
         None => None,
     };
     // A lost response must never cause this client to replay a side-effecting tool call.
     config.reinit_on_expired_session = false;
     let transport = StreamableHttpClientTransport::with_client(
-        crate::http::BoundedHttpClient::new(token_command)?,
+        crate::http::BoundedHttpClient::new(token_source)?,
         config,
     );
     // The HTTP worker switches to legacy stream and session handling even when
@@ -1853,10 +1859,11 @@ mod tests {
             auth_log.to_str().unwrap(),
         ])
         .await;
-        let client = crate::http::BoundedHttpClient::new(Some(
-            crate::credential::TokenCommand::new(helper, Arc::default()),
-        ))
-        .unwrap();
+        let client =
+            crate::http::BoundedHttpClient::new(Some(crate::credential::TokenSource::Command(
+                crate::credential::TokenCommand::new(helper, Arc::default()),
+            )))
+            .unwrap();
         let endpoint: Arc<str> = endpoint.into();
         for expected in ["initial", "rotated"] {
             std::fs::write(&token, expected).unwrap();

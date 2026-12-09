@@ -22,6 +22,8 @@ pub struct Server {
     token_env: Option<String>,
     request_timeout: Option<Duration>,
     token_command: Option<PathBuf>,
+    #[cfg(unix)]
+    token_file: Option<crate::token::TokenFile>,
     command: Vec<OsString>,
     policy_command: Option<(PathBuf, Duration)>,
 }
@@ -43,6 +45,8 @@ impl Server {
             token_env: None,
             request_timeout: None,
             token_command: None,
+            #[cfg(unix)]
+            token_file: None,
             command: Vec::new(),
             policy_command: None,
         };
@@ -102,6 +106,26 @@ impl Server {
                     server.token_env = Some(env.into());
                     options = tail;
                 }
+                [flag, value, tail @ ..] if flag == "--bearer-token-file" => {
+                    ensure!(
+                        server.uri != "stdio://",
+                        "--bearer-token-file is only valid for HTTP servers"
+                    );
+                    #[cfg(unix)]
+                    {
+                        ensure!(server.token_file.is_none(), "duplicate --bearer-token-file");
+                        ensure!(!value.is_empty(), "--bearer-token-file requires a path");
+                        server.token_file = Some(crate::token::TokenFile::new(value));
+                        options = tail;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = (value, tail);
+                        bail!(
+                            "--bearer-token-file is not supported on this platform; use --bearer-token-command"
+                        );
+                    }
+                }
                 [flag, ..] if flag == "--bearer-token-command" => {
                     ensure!(
                         server.uri != "stdio://",
@@ -133,8 +157,8 @@ impl Server {
             }
         }
         ensure!(
-            server.token_env.is_none() || server.token_command.is_none(),
-            "use either --bearer-token-env or --bearer-token-command, not both"
+            server.token_source_count() <= 1,
+            "use only one of --bearer-token-env, --bearer-token-file and --bearer-token-command"
         );
         if server.uri == "stdio://" {
             ensure!(
@@ -150,12 +174,44 @@ impl Server {
         Ok(server)
     }
 
+    fn has_token_file(&self) -> bool {
+        #[cfg(unix)]
+        return self.token_file.is_some();
+        #[cfg(not(unix))]
+        false
+    }
+
+    fn token_source_count(&self) -> usize {
+        #[cfg(unix)]
+        let file = self.token_file.is_some();
+        #[cfg(not(unix))]
+        let file = false;
+        [self.token_env.is_some(), file, self.token_command.is_some()]
+            .into_iter()
+            .filter(|set| *set)
+            .count()
+    }
+
+    /// Fail at startup, before any network I/O, when the token file is unusable.
+    /// Later requests read the file again, so a rotated token needs no remount.
+    #[cfg(unix)]
+    fn check_token_file(&self) -> Result<()> {
+        if let Some(file) = &self.token_file {
+            let label = self.name.as_deref().unwrap_or("MCP server");
+            file.read()
+                .map(drop)
+                .with_context(|| format!("bearer token for {label}"))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn request_timeout(&self, default: Duration) -> Duration {
         self.request_timeout.unwrap_or(default)
     }
 
     fn bearer_token(&self) -> Result<Option<String>> {
-        if self.token_command.is_some() {
+        if self.token_command.is_some() || self.has_token_file() {
+            // The command and the file are read per request; no copy is held here.
             Ok(None)
         } else if let Some(env) = &self.token_env {
             let token =
@@ -177,12 +233,16 @@ impl Server {
         token: Option<&'a str>,
         token_envs: Arc<[String]>,
     ) -> Option<credential::Auth<'a>> {
-        match self.token_command.take() {
-            Some(program) => Some(credential::Auth::Command(credential::TokenCommand::new(
+        if let Some(program) = self.token_command.take() {
+            return Some(credential::Auth::Command(credential::TokenCommand::new(
                 program, token_envs,
-            ))),
-            None => token.map(credential::Auth::Static),
+            )));
         }
+        #[cfg(unix)]
+        if let Some(file) = self.token_file.take() {
+            return Some(credential::Auth::File(file));
+        }
+        token.map(credential::Auth::Static)
     }
 }
 
@@ -432,6 +492,8 @@ pub(crate) async fn start_servers(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
         "multiple MCP servers require names"
     );
+    #[cfg(unix)]
+    servers.iter().try_for_each(Server::check_token_file)?;
     let names = servers.iter().filter_map(|server| server.name.as_deref());
     let paths = tree::Paths::for_mount_options(servers.len(), names, naming, &tools)?;
     let tokens: Vec<_> = servers
@@ -1176,5 +1238,144 @@ mod tests {
         let expected = ["MCPFS_BEARER_TOKEN", "A_TOKEN", "B_TOKEN"];
         assert_eq!(helper.hidden_env(), expected);
         assert_eq!(policy.hidden_env(), expected);
+    }
+
+    #[test]
+    fn a_server_takes_exactly_one_token_source() {
+        let pairs = [
+            ["--bearer-token-file", "/t", "--bearer-token-env", "TOK"],
+            ["--bearer-token-env", "TOK", "--bearer-token-file", "/t"],
+            [
+                "--bearer-token-file",
+                "/t",
+                "--bearer-token-command",
+                "/helper",
+            ],
+            [
+                "--bearer-token-command",
+                "/helper",
+                "--bearer-token-file",
+                "/t",
+            ],
+            [
+                "--bearer-token-env",
+                "TOK",
+                "--bearer-token-command",
+                "/helper",
+            ],
+        ];
+        for pair in pairs {
+            let args: Vec<OsString> = ["/mnt", "--server", "a", "https://example.invalid"]
+                .into_iter()
+                .chain(pair)
+                .map(Into::into)
+                .collect();
+            let error = format!(
+                "{:#}",
+                parse_mount(&args)
+                    .err()
+                    .expect("two sources must be refused")
+            );
+            assert!(error.contains("only one of"), "{error}");
+        }
+        let stdio: Vec<OsString> = [
+            "/mnt",
+            "--server",
+            "a",
+            "stdio://",
+            "--bearer-token-file",
+            "/t",
+            "--command",
+            "x",
+        ]
+        .map(Into::into)
+        .into();
+        assert!(parse_mount(&stdio).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_file_is_scoped_to_its_server() {
+        let args = [
+            "/mount",
+            "--server",
+            "a",
+            "https://example.invalid/a",
+            "--bearer-token-file",
+            "/run/a.token",
+            "--server",
+            "b",
+            "https://example.invalid/b",
+            "--bearer-token-env",
+            "B_TOKEN",
+        ]
+        .map(OsString::from);
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        assert_eq!(
+            servers[0].token_file.as_ref().map(|file| file.path()),
+            Some(Path::new("/run/a.token"))
+        );
+        assert!(servers[0].token_env.is_none());
+        assert!(servers[1].token_file.is_none());
+        assert_eq!(servers[1].token_env.as_deref(), Some("B_TOKEN"));
+        assert!(servers[0].bearer_token().unwrap().is_none());
+
+        let single = [
+            "https://example.invalid/mcp",
+            "/mount",
+            "--bearer-token-file",
+            "/t",
+        ]
+        .map(OsString::from);
+        assert!(parse_mount(&single).unwrap().1[0].token_file.is_some());
+
+        let duplicate = [
+            "/m",
+            "--server",
+            "a",
+            "https://example.invalid/y",
+            "--bearer-token-file",
+            "/t",
+            "--bearer-token-file",
+            "/u",
+        ]
+        .map(OsString::from);
+        assert!(parse_mount(&duplicate).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unusable_token_file_fails_startup_naming_server_and_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "hunter2hunter2\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let args: Vec<OsString> = [
+            "/mount",
+            "--server",
+            "secured",
+            // Nothing listens here: reaching the network would give a different error.
+            "http://127.0.0.1:1/mcp",
+            "--bearer-token-file",
+            path.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let error = start_servers(
+            servers,
+            NamingPolicy::Posix,
+            ToolForm::bash("mcpfs"),
+            std::future::pending(),
+        )
+        .await
+        .err()
+        .unwrap();
+        let text = format!("{error:#}");
+        assert!(text.contains("bearer token for secured"), "{text}");
+        assert!(text.contains(path.to_str().unwrap()), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
     }
 }

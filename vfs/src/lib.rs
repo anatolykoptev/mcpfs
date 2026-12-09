@@ -10,6 +10,8 @@ mod policy;
 mod search;
 mod session;
 mod stdio;
+#[cfg(unix)]
+mod token;
 mod tool;
 mod tool_filter;
 mod tree;

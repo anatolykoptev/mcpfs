@@ -24,6 +24,8 @@ url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+nix = { version = "0.29", features = ["user"] } # same pin as fusefs; bump both together
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
