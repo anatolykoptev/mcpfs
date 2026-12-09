@@ -1,3 +1,4 @@
+<!-- Modified in OxMCP. -->
 # oxmcp on macOS
 
 On macOS oxmcp uses the NFS client built into the system. `oxmcp` serves a read-only NFSv3 export over a private Unix socket and mounts it with `/sbin/mount_nfs` as the current user. It needs no kernel extension, no macFUSE and no administrator rights. Mounting needs macOS 26 or later, the first release with `funmount`. It was tested on macOS 27 on Apple silicon. The layout, the Bash tool scripts and the search command are the Linux ones.

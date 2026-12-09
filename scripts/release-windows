@@ -76,7 +76,7 @@ flags=(-C target-feature=+crt-static "--remap-path-prefix=$wwork=/build" -C 'lin
 CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${flags[*]}")
 export CARGO_ENCODED_RUSTFLAGS
 export CARGO_TARGET_DIR="$wwork\\target"
-(cd "$src" && cargo build --frozen --release --target "$target" -p oxmcp -p oxmcp-tool)
+(cd "$src" && cargo build --frozen --release --target "$target" $(sed "s/^/-p /" scripts/release-packages | tr "\n" " "))
 
 stage=$work/stage/$name
 mkdir -p "$stage/docs"

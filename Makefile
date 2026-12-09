@@ -1,3 +1,4 @@
+# Modified in OxMCP.
 CARGO ?= cargo
 UNAME := $(shell uname -s)
 .PHONY: fmt lint test test-live preflight

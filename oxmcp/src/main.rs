@@ -29,6 +29,9 @@ fn main() -> ExitCode {
     if print_version_if_asked() {
         return ExitCode::SUCCESS;
     }
+    // Before any thread or child process exists: nothing spawned later may inherit the token.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    oxmcp_vfs::take_token_env();
     mount()
 }
 

@@ -34,7 +34,7 @@ use crate::cache::{Cache, FetchTime};
 use crate::tree::{Kind, MIME, Node, Tree};
 
 pub use search::{run as search_script, run_index as search_index};
-pub use session::{Server, Sessions, parse_mount};
+pub use session::{Server, Sessions, parse_mount, take_token_env};
 pub use tool::{Descriptor, SearchRow, input as tool_input};
 
 pub const ROOT: u64 = tree::ROOT;

@@ -18,16 +18,16 @@ use crate::{
 
 /// The single-server default token, read from the mounting process's environment.
 pub(crate) const TOKEN_ENV: &str = "OXMCP_BEARER_TOKEN";
-/// Deprecated spelling of [`TOKEN_ENV`] from the project OxMCP is based on; removed in v0.2.0.
+/// Deprecated spelling of [`TOKEN_ENV`] from the project OxMCP is based on; removed in v0.5.0.
 pub(crate) const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 /// Every default-token spelling, none of which a child process may inherit.
 pub(crate) const HIDDEN_TOKEN_ENVS: [&str; 2] = [TOKEN_ENV, LEGACY_TOKEN_ENV];
 
 const TIMEOUT_FLAG: &str = "--request-timeout";
-/// Deprecated spelling of [`TIMEOUT_FLAG`] from the fork; same field, removed in v0.2.0.
+/// Deprecated spelling of [`TIMEOUT_FLAG`] from the fork; same field, removed in v0.5.0.
 const TIMEOUT_ALIAS: &str = "--tool-timeout";
 const DENY_FLAG: &str = "--deny-tool";
-/// Deprecated spelling of [`DENY_FLAG`] from the fork; same list, removed in v0.2.0.
+/// Deprecated spelling of [`DENY_FLAG`] from the fork; same list, removed in v0.5.0.
 const DENY_ALIAS: &str = "--exclude-tool";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -310,13 +310,8 @@ impl Server {
             );
             Ok(Some(token))
         } else if self.name.is_none() && self.uri != "stdio://" {
-            let (token, legacy) = default_env_token(|name| std::env::var(name).ok());
-            if legacy {
-                report(format_args!(
-                    "{LEGACY_TOKEN_ENV} is deprecated, use {TOKEN_ENV}"
-                ));
-            }
-            Ok(token)
+            // Taken at process start when the binary called take_token_env; read live otherwise.
+            Ok(PROCESS_TOKEN.get_or_init(read_default_token).clone())
         } else {
             Ok(None)
         }
@@ -337,6 +332,32 @@ impl Server {
             return Some(credential::Auth::File(file));
         }
         token.map(credential::Auth::Static)
+    }
+}
+
+static PROCESS_TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+fn read_default_token() -> Option<String> {
+    let (token, legacy) = default_env_token(|name| std::env::var(name).ok());
+    if legacy {
+        report(format_args!(
+            "{LEGACY_TOKEN_ENV} is deprecated, use {TOKEN_ENV}"
+        ));
+    }
+    token
+}
+
+/// Read the single-server default token once and remove every default-token variable from the
+/// process environment, so nothing spawned later (`mount_nfs`, `fusermount3`, a helper) can
+/// inherit it. Call it first thing in `main`, while the process is still single-threaded: it
+/// calls `remove_var`. The per-spawn scrubs stay as a second layer.
+pub fn take_token_env() {
+    PROCESS_TOKEN.get_or_init(read_default_token);
+    for name in HIDDEN_TOKEN_ENVS {
+        if std::env::var_os(name).is_some() {
+            // SAFETY: documented above; callers run this before any thread starts.
+            unsafe { std::env::remove_var(name) };
+        }
     }
 }
 

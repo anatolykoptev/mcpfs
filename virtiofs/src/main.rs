@@ -232,6 +232,8 @@ mod tests {
 
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
+    // Single-threaded here: nothing spawned later may inherit the token.
+    oxmcp_vfs::take_token_env();
     match run(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(code) => code,
         Err(error) => {

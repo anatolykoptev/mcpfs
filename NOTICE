@@ -10,7 +10,7 @@ Apache License 2.0, itself based on openai/mcpfs: the macOS NFS adapter,
 the Windows WinFsp adapter, tool filters, the policy command and the
 credential helper.
 
-It includes a modified copy of nfs3_server 0.11.1
+It includes a modified copy of nfs3_server
 (https://github.com/Vaiz/nfs3), BSD 3-Clause License; see
 third_party/nfs3_server/LICENSE and MODIFICATIONS.md.
 

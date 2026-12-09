@@ -1,3 +1,4 @@
+<!-- Modified in OxMCP. -->
 # oxmcp on Windows
 
 OxMCP's native Windows adapter, which comes from mcpmount, is built on [WinFsp](https://github.com/winfsp/winfsp) (Windows File System Proxy, Copyright (C) Bill Zissimopoulos) and added to the openai/mcpfs code. The Linux adapters (FUSE and virtio-fs) use the upstream layout, scripts and ioctl ABI.

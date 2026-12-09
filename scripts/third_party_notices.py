@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import os
+import pathlib
 import re
 import subprocess
 
@@ -51,8 +52,10 @@ def linked_crates(src, target):
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
     members = set(meta["workspace_members"])
-    roots = [i for i in members if packages[i]["name"] in ("oxmcp", "oxmcp-tool")]
-    assert len(roots) == 2, roots
+    # One definition of the release packages: the file the release scripts build from.
+    names = set((pathlib.Path(__file__).with_name("release-packages")).read_text().split())
+    roots = [i for i in members if packages[i]["name"] in names]
+    assert len(roots) == len(names), (names, roots)
     seen, stack = set(), roots
     while stack:
         for dep in nodes[stack.pop()]["deps"]:
