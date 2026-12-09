@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -140,7 +141,7 @@ fn literal_batch_command(
         return Err(io::Error::last_os_error());
     }
     let cmd = PathBuf::from(OsString::from_wide(&directory[..len])).join("cmd.exe");
-    let mut variable = "MCPFS_STDIO_BATCH_COMMAND".to_owned();
+    let mut variable = "OXMCP_STDIO_BATCH_COMMAND".to_owned();
     while removed
         .iter()
         .any(|name| name.eq_ignore_ascii_case(&variable))
@@ -281,7 +282,7 @@ mod tests {
     #[tokio::test]
     async fn launcher_directory_percent_signs_are_literal() {
         let directory = tempfile::tempdir().unwrap();
-        let parent = directory.path().join("%MCPFS_REVIEW_LITERAL% & test");
+        let parent = directory.path().join("%OXMCP_REVIEW_LITERAL% & test");
         std::fs::create_dir(&parent).unwrap();
         std::fs::write(
             parent.join("launcher.CMD"),
@@ -290,12 +291,12 @@ mod tests {
         .unwrap();
         let mut launcher = command(
             parent.join("launcher").as_os_str(),
-            &["two words %MCPFS_REVIEW_LITERAL% !".into()],
+            &["two words %OXMCP_REVIEW_LITERAL% !".into()],
             &[],
         )
         .unwrap();
         let output = launcher
-            .env("MCPFS_REVIEW_LITERAL", "wrong")
+            .env("OXMCP_REVIEW_LITERAL", "wrong")
             .output()
             .await
             .unwrap();
@@ -306,7 +307,7 @@ mod tests {
         );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
-            "actual=two words %MCPFS_REVIEW_LITERAL% !"
+            "actual=two words %OXMCP_REVIEW_LITERAL% !"
         );
     }
 }

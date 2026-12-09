@@ -1,9 +1,10 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use std::future::Future;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use mcpfs_vfs::{FsError, ToolOutput, Vfs};
+use oxmcp_vfs::{FsError, ToolOutput, Vfs};
 use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, oneshot};
@@ -191,7 +192,7 @@ impl Exchange {
 fn failure(message: String) -> ToolOutput {
     ToolOutput {
         bytes: serde_json::to_vec(&json!({"error": {"message": message}})).unwrap(),
-        status: mcpfs_vfs::ToolStatus::Error,
+        status: oxmcp_vfs::ToolStatus::Error,
     }
 }
 
@@ -226,7 +227,7 @@ impl OpenControl {
         parse_slots: Arc<Semaphore>,
     ) -> Result<Self, FsError> {
         let descriptor = vfs.open_descriptor(ino, fh)?;
-        let tool = vfs.inode_kind(ino)? == mcpfs_vfs::InodeKind::Tool;
+        let tool = vfs.inode_kind(ino)? == oxmcp_vfs::InodeKind::Tool;
         Ok(Self {
             vfs,
             ino,

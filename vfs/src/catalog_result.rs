@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -9,7 +10,7 @@ use serde_json::Value;
 
 pub(crate) const LIST_SKILLS: &str = "skills/list";
 pub(crate) const READ_DIRECTORY: &str = "resources/directory/read";
-pub(crate) const RAW_CATALOG: &str = "mcpfs.catalog-result";
+pub(crate) const RAW_CATALOG: &str = "oxmcp.catalog-result";
 
 pub(crate) type RawMessage = JsonRpcMessage<ServerRequest, Value, ServerNotification>;
 

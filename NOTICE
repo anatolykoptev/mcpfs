@@ -1,1 +1,19 @@
+OxMCP
+Copyright 2026 Anatoly Koptev
+
+This product is based on openai/mcpfs (https://github.com/openai/mcpfs),
+Apache License 2.0:
 Copyright 2026, OpenAI
+
+It includes code from mcpmount (https://github.com/Xopoko/mcpmount),
+Apache License 2.0, itself based on openai/mcpfs: the macOS NFS adapter,
+the Windows WinFsp adapter, tool filters, the policy command and the
+credential helper.
+
+It includes a modified copy of nfs3_server
+(https://github.com/Vaiz/nfs3), BSD 3-Clause License; see
+third_party/nfs3_server/LICENSE and MODIFICATIONS.md.
+
+The Windows executable statically links the winfsp and winfsp-sys crates
+(GPL-3.0) and is distributed under GPL-3.0; see LICENSE-GPL-3.0.txt.
+OxMCP is not affiliated with or endorsed by OpenAI.

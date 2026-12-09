@@ -1,9 +1,10 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use std::io::Write;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use mcpfs_vfs::{MAX_TOOL_INPUT, ToolStatus};
+use oxmcp_vfs::{MAX_TOOL_INPUT, ToolStatus};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 

@@ -1,6 +1,7 @@
 # Modified in mcpmount, a project based on openai/mcpfs.
+# Modified in OxMCP.
 [package]
-name = "mcpfs-virtiofs"
+name = "oxmcp-virtiofs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,8 +12,8 @@ description = "Serve MCP filesystems to Linux guests over vhost-user virtio-fs"
 anyhow.workspace = true
 fuse-backend-rs = { version = "0.14", default-features = false, features = ["fusedev", "virtiofs"] }
 libc.workspace = true
-mcpfs-ioctl = { path = "../ioctl" }
-mcpfs-vfs = { path = "../vfs" }
+oxmcp-ioctl = { path = "../ioctl" }
+oxmcp-vfs = { path = "../vfs" }
 signal-hook-registry = "1.4"
 tokio.workspace = true
 vhost = { version = "0.15", features = ["vhost-user-backend"] }

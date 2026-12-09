@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -15,13 +16,18 @@ use crate::{
     report, tree,
 };
 
+/// The single-server default token, read from the mounting process's environment.
+pub(crate) const TOKEN_ENV: &str = "OXMCP_BEARER_TOKEN";
+/// Deprecated spelling of [`TOKEN_ENV`] from the project OxMCP is based on; removed in v0.5.0.
 pub(crate) const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
+/// Every default-token spelling, none of which a child process may inherit.
+pub(crate) const HIDDEN_TOKEN_ENVS: [&str; 2] = [TOKEN_ENV, LEGACY_TOKEN_ENV];
 
 const TIMEOUT_FLAG: &str = "--request-timeout";
-/// Deprecated spelling of [`TIMEOUT_FLAG`] from the fork; same field, removed in v0.2.0.
+/// Deprecated spelling of [`TIMEOUT_FLAG`] from the fork; same field, removed in v0.5.0.
 const TIMEOUT_ALIAS: &str = "--tool-timeout";
 const DENY_FLAG: &str = "--deny-tool";
-/// Deprecated spelling of [`DENY_FLAG`] from the fork; same list, removed in v0.2.0.
+/// Deprecated spelling of [`DENY_FLAG`] from the fork; same list, removed in v0.5.0.
 const DENY_ALIAS: &str = "--exclude-tool";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -292,19 +298,32 @@ impl Server {
     }
 
     fn bearer_token(&self) -> Result<Option<String>> {
+        self.bearer_token_with(env_value)
+    }
+
+    fn bearer_token_with(
+        &self,
+        env_value: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<String>> {
         if self.token_command.is_some() || self.has_token_file() {
             // The command and the file are read per request; no copy is held here.
             Ok(None)
         } else if let Some(env) = &self.token_env {
             let token =
-                std::env::var(env).with_context(|| format!("reading bearer token from {env}"))?;
+                env_value(env).with_context(|| format!("reading bearer token from {env}"))?;
             ensure!(
                 !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
                 "invalid bearer token in {env}"
             );
             Ok(Some(token))
         } else if self.name.is_none() && self.uri != "stdio://" {
-            Ok(std::env::var(LEGACY_TOKEN_ENV).ok())
+            let (token, legacy) = default_env_token(env_value);
+            if legacy {
+                report(format_args!(
+                    "{LEGACY_TOKEN_ENV} is deprecated, use {TOKEN_ENV}"
+                ));
+            }
+            Ok(token)
         } else {
             Ok(None)
         }
@@ -328,8 +347,67 @@ impl Server {
     }
 }
 
+/// The default-token variables as they were at process start, each kept with its own name.
+/// Set once by [`take_token_env`]; the one source for default and explicit
+/// `--bearer-token-env` resolution of those names.
+static SNAPSHOT: std::sync::OnceLock<Vec<(&'static str, zeroize::Zeroizing<String>)>> =
+    std::sync::OnceLock::new();
+
+/// The value of an environment variable: for a default-token name, the start-up snapshot when
+/// [`take_token_env`] ran. Library callers that never called it read the live environment.
+fn env_value(name: &str) -> Option<String> {
+    match SNAPSHOT.get() {
+        Some(snapshot) if HIDDEN_TOKEN_ENVS.contains(&name) => snapshot
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.to_string()),
+        _ => std::env::var(name).ok(),
+    }
+}
+
+/// Snapshot the default-token variables, then remove them from the process environment, so
+/// nothing spawned later (`mount_nfs`, `fusermount3`, a helper) can inherit them. Servers still
+/// read them: through the snapshot, as the default token or as a `--bearer-token-env` name.
+/// The per-spawn scrubs stay as a second layer.
+///
+/// # Safety
+///
+/// Calls `std::env::remove_var`. Call it before any other thread or async runtime starts, and
+/// only once, first thing in `main`.
+pub unsafe fn take_token_env() {
+    let taken = HIDDEN_TOKEN_ENVS
+        .into_iter()
+        .filter_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| (name, zeroize::Zeroizing::new(value)))
+        })
+        .collect();
+    let _ = SNAPSHOT.set(taken);
+    for name in HIDDEN_TOKEN_ENVS {
+        if std::env::var_os(name).is_some() {
+            // SAFETY: the caller guarantees the process is single-threaded.
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+}
+
+/// The default token and whether it came from the deprecated spelling. The new name wins.
+fn default_env_token(get: impl Fn(&str) -> Option<String>) -> (Option<String>, bool) {
+    match get(TOKEN_ENV) {
+        Some(token) => (Some(token), false),
+        None => {
+            let token = get(LEGACY_TOKEN_ENV);
+            let legacy = token.is_some();
+            (token, legacy)
+        }
+    }
+}
+
 fn token_environment(servers: &[Server]) -> Arc<[String]> {
-    std::iter::once(LEGACY_TOKEN_ENV.to_owned())
+    HIDDEN_TOKEN_ENVS
+        .into_iter()
+        .map(str::to_owned)
         .chain(servers.iter().filter_map(|server| server.token_env.clone()))
         .collect()
 }
@@ -727,7 +805,7 @@ mod tests {
             start_servers(
                 servers,
                 NamingPolicy::Posix,
-                ToolForm::bash("mcpfs"),
+                ToolForm::bash("oxmcp-tool"),
                 std::future::pending(),
             ),
         )
@@ -1346,9 +1424,56 @@ mod tests {
         let Some(credential::Auth::Command(helper)) = servers[0].auth(None, token_envs) else {
             panic!("expected a credential helper");
         };
-        let expected = ["MCPFS_BEARER_TOKEN", "A_TOKEN", "B_TOKEN"];
+        let expected = [
+            "OXMCP_BEARER_TOKEN",
+            "MCPFS_BEARER_TOKEN",
+            "A_TOKEN",
+            "B_TOKEN",
+        ];
         assert_eq!(helper.hidden_env(), expected);
         assert_eq!(policy.hidden_env(), expected);
+    }
+
+    #[test]
+    fn default_token_prefers_the_new_name_and_flags_the_deprecated_one() {
+        fn env<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
+            |name| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        }
+        let both = [("OXMCP_BEARER_TOKEN", "new"), ("MCPFS_BEARER_TOKEN", "old")];
+        assert_eq!(default_env_token(env(&both)), (Some("new".into()), false));
+        let legacy = [("MCPFS_BEARER_TOKEN", "old")];
+        assert_eq!(default_env_token(env(&legacy)), (Some("old".into()), true));
+        assert_eq!(default_env_token(env(&[])), (None, false));
+    }
+
+    #[test]
+    fn explicit_bearer_token_env_naming_a_default_variable_resolves_from_the_snapshot() {
+        // After take_token_env the live environment no longer holds these names.
+        let snapshot = |name: &str| {
+            (name == "OXMCP_BEARER_TOKEN" || name == "MCPFS_BEARER_TOKEN")
+                .then(|| format!("token-of-{name}"))
+        };
+        for name in ["OXMCP_BEARER_TOKEN", "MCPFS_BEARER_TOKEN"] {
+            let args = [
+                "/mnt",
+                "--server",
+                "a",
+                "https://example.invalid",
+                "--bearer-token-env",
+                name,
+            ]
+            .map(OsString::from);
+            let (_, servers, _) = parse_mount(&args).unwrap();
+            assert_eq!(
+                servers[0].bearer_token_with(snapshot).unwrap(),
+                Some(format!("token-of-{name}"))
+            );
+        }
     }
 
     fn mount_args(extra: &[&str]) -> Vec<OsString> {
@@ -1618,7 +1743,7 @@ mod tests {
         let error = start_servers(
             servers,
             NamingPolicy::Posix,
-            ToolForm::bash("mcpfs"),
+            ToolForm::bash("oxmcp-tool"),
             std::future::pending(),
         )
         .await
@@ -1824,7 +1949,7 @@ mod tests {
         let error = start_servers(
             servers,
             NamingPolicy::Posix,
-            ToolForm::bash("mcpfs"),
+            ToolForm::bash("oxmcp-tool"),
             std::future::pending(),
         )
         .await

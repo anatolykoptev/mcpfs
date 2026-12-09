@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use std::process::ExitCode;
 
 #[cfg(any(windows, test))]
@@ -9,12 +10,12 @@ fn main() -> ExitCode {
     use std::io::Write;
 
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    match mcpfs::run_helper(&args) {
+    match oxmcp_tool::run_helper(&args) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             // stderr may share a pipe with stdout that the reader has closed.
-            let _ = writeln!(std::io::stderr().lock(), "mcpfs: {error:#}");
+            let _ = writeln!(std::io::stderr().lock(), "oxmcp: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -33,7 +34,7 @@ fn main() -> ExitCode {
     match shim::run(&args) {
         Ok(code) => code,
         Err(error) => {
-            let _ = writeln!(std::io::stderr().lock(), "mcpfs: {error:#}");
+            let _ = writeln!(std::io::stderr().lock(), "oxmcp: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -41,6 +42,6 @@ fn main() -> ExitCode {
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn main() -> ExitCode {
-    eprintln!("mcpfs: supported on Linux, macOS and Windows");
+    eprintln!("oxmcp: supported on Linux, macOS and Windows");
     ExitCode::FAILURE
 }

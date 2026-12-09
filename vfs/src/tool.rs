@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 mod help;
 
 use std::collections::BTreeMap;
@@ -371,7 +372,12 @@ fn executable_help_uses_the_same_header_and_option_fallback_as_the_bash_script()
             "additionalProperties": false
         }
     });
-    let shell = script(Path::new("mcpfs"), Path::new(DEFAULT_BASH), "nul.", &schema);
+    let shell = script(
+        Path::new("oxmcp-tool"),
+        Path::new(DEFAULT_BASH),
+        "nul.",
+        &schema,
+    );
     let shell = std::str::from_utf8(&shell).unwrap();
     let expected_help: String = shell
         .lines()

@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 use std::ffi::{CStr, OsStr};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -9,8 +10,8 @@ use fuse_backend_rs::api::filesystem::{
     Context, DirEntry, Entry, FileSystem, GetxattrReply, ListxattrReply, OpenOptions,
     ZeroCopyWriter,
 };
-use mcpfs_ioctl::{Ioctls, errno, listxattr};
-use mcpfs_vfs::{Attr, FileKind, FsError, Vfs};
+use oxmcp_ioctl::{Ioctls, errno, listxattr};
+use oxmcp_vfs::{Attr, FileKind, FsError, Vfs};
 use tokio::runtime::Handle;
 
 const TTL: Duration = Duration::from_secs(1);

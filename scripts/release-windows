@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
+# Modified in OxMCP.
 # Build the Windows release of one commit in Git Bash:
 #   scripts/release-windows VERSION COMMIT OUTDIR
-# OUTDIR receives mcpmount-VERSION-x86_64-pc-windows-msvc.zip, the source zip
-# mcpmount-VERSION-source.zip with every Rust dependency vendored, and a SHA-256
+# OUTDIR receives oxmcp-VERSION-x86_64-pc-windows-msvc.zip, the source zip
+# oxmcp-VERSION-source.zip with every Rust dependency vendored, and a SHA-256
 # file for each. The executables are built offline from the source zip's tree.
 # Needs Rust with the MSVC toolchain, LLVM with LIBCLANG_PATH set, and Python 3
 # (PYTHON, default python).
@@ -18,7 +19,7 @@ repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 mkdir -p -- "$3"
 out=$(cd -- "$3" && pwd)
 python=${PYTHON:-python}
-name=mcpmount-$version
+name=oxmcp-$version
 target=x86_64-pc-windows-msvc
 outputs=("$name-source.zip" "$name-source.zip.sha256" "$name-$target.zip" "$name-$target.zip.sha256")
 for file in "${outputs[@]}"; do
@@ -75,12 +76,12 @@ flags=(-C target-feature=+crt-static "--remap-path-prefix=$wwork=/build" -C 'lin
 CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${flags[*]}")
 export CARGO_ENCODED_RUSTFLAGS
 export CARGO_TARGET_DIR="$wwork\\target"
-(cd "$src" && cargo build --frozen --release --target "$target" -p mcpmount -p mcpfs)
+(cd "$src" && cargo build --frozen --release --target "$target" $(sed "s/^/-p /" scripts/release-packages | tr "\n" " "))
 
 stage=$work/stage/$name
 mkdir -p "$stage/docs"
 bin=$work/target/$target/release
-cp "$bin/mcpmount.exe" "$bin/mcpfs.exe" "$src/LICENSE" "$src/LICENSE-GPL-3.0.txt" "$src/NOTICE" \
+cp "$bin/oxmcp.exe" "$bin/oxmcp-tool.exe" "$src/LICENSE" "$src/LICENSE-GPL-3.0.txt" "$src/NOTICE" \
   "$src/README.md" "$src/THIRD-PARTY-NOTICES.txt" "$stage/"
 cp "$src/docs/windows.md" "$stage/docs/"
 
@@ -98,6 +99,6 @@ for exe in sys.argv[1:]:
     for path in paths:
         if path.encode("utf-8") in data or path.encode("utf-16-le") in data:
             sys.exit(f"error: {exe} contains {path}")
-' "$(cygpath -w "$stage/mcpmount.exe")" "$(cygpath -w "$stage/mcpfs.exe")"
+' "$(cygpath -w "$stage/oxmcp.exe")" "$(cygpath -w "$stage/oxmcp-tool.exe")"
 archive "$work/stage" "$name" "$name-$target.zip"
 mv -- "${outputs[@]/#/$ready/}" "$out/"

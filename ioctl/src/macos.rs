@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
@@ -8,7 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use mcpfs_vfs::MAX_TOOL_INPUT;
+use oxmcp_vfs::MAX_TOOL_INPUT;
 
 use crate::lookup::{BUFFER_LIMIT, CHUNK_BYTES, Command, DIRECTORY, OpenName};
 use crate::{RUN_FAILED, RUN_SUCCEEDED, RUN_TEXT, write_result};
@@ -125,7 +126,7 @@ pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
         [flag, args @ ..] if flag == "--pretty" => (true, args),
         _ => (false, args),
     };
-    let (bytes, status) = invoke(file, &mcpfs_vfs::tool_input(args)?)?;
+    let (bytes, status) = invoke(file, &oxmcp_vfs::tool_input(args)?)?;
     write_result(
         &bytes,
         pretty,

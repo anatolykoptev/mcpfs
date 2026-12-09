@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 #![cfg(target_os = "linux")]
 
 use std::ffi::CString;
@@ -15,7 +16,7 @@ use fuse_backend_rs::abi::fuse_abi::{
     AttrOut, Dirent, EntryOut, GETATTR_FH, GetattrIn, GetxattrIn, InHeader, InitIn, InitOut,
     IoctlIn, IoctlOut, Opcode, OpenIn, OpenOut, OutHeader, ReadIn, ReleaseIn, SetattrIn,
 };
-use mcpfs_ioctl::{APPEND, FRAME, NEXT, RUN, RUN_SUCCEEDED};
+use oxmcp_ioctl::{APPEND, FRAME, NEXT, RUN, RUN_SUCCEEDED};
 use vhost::vhost_user::message::{
     VhostUserHeaderFlag, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
 };
@@ -35,7 +36,7 @@ const BUFFER_SIZE: usize = 0x2000;
 const QUEUE_SIZE: u16 = 32;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const ROOT: u64 = 1;
-const HELPER: &str = "/usr/local/bin/mcpfs";
+const HELPER: &str = "/usr/local/bin/oxmcp-tool";
 
 struct Daemon(Child);
 
@@ -105,7 +106,7 @@ impl Drop for Daemon {
 fn start_daemon(socket: &Path, gate: &Path) -> Result<Daemon> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
     Ok(Daemon(
-        Command::new(env!("CARGO_BIN_EXE_mcpfs-virtiofs"))
+        Command::new(env!("CARGO_BIN_EXE_oxmcp-virtiofs"))
             .args(["--guest-helper", HELPER, "stdio://"])
             .arg(socket)
             .args(["--", "python3"])
@@ -454,7 +455,7 @@ fn names(mut bytes: &[u8]) -> Result<Vec<&str>> {
 #[test]
 fn virtiofs_removes_socket_when_signalled() -> Result<()> {
     let directory = tempfile::Builder::new()
-        .prefix("mcpfs-vu-")
+        .prefix("oxmcp-vu-")
         .tempdir_in("/tmp")?;
     let socket = directory.path().join("device.sock");
     let mut daemon = start_daemon(&socket, directory.path())?;
@@ -491,7 +492,7 @@ fn virtiofs_removes_socket_when_signalled() -> Result<()> {
 fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
     // Unix domain socket names must fit in sockaddr_un.sun_path.
     let directory = tempfile::Builder::new()
-        .prefix("mcpfs-vu-")
+        .prefix("oxmcp-vu-")
         .tempdir_in("/tmp")?;
     let socket = directory.path().join("device.sock");
     let mut daemon = start_daemon(&socket, directory.path())?;
@@ -664,7 +665,7 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
 #[test]
 fn guest_open_capacity_recovers_after_release_and_destroy() -> Result<()> {
     let directory = tempfile::Builder::new()
-        .prefix("mcpfs-vu-")
+        .prefix("oxmcp-vu-")
         .tempdir_in("/tmp")?;
     let socket = directory.path().join("device.sock");
     let mut daemon = start_daemon(&socket, directory.path())?;

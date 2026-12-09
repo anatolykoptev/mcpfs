@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::File;
@@ -8,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use mcpfs_vfs::{FsError, Vfs};
+use oxmcp_vfs::{FsError, Vfs};
 
 use crate::protocol::*;
 
@@ -151,7 +152,7 @@ impl Run {
             }
             Err(error) => {
                 *state.lock().unwrap() = Call::Input(BufferedInput::default());
-                eprintln!("mcpfs: decoding tool arguments: {error}");
+                eprintln!("oxmcp: decoding tool arguments: {error}");
                 return Err(libc::EIO);
             }
         };
@@ -202,7 +203,7 @@ pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
         [flag, args @ ..] if flag == "--pretty" => (true, args),
         _ => (false, args),
     };
-    let (bytes, status) = invoke(file, &mcpfs_vfs::tool_input(args)?)?;
+    let (bytes, status) = invoke(file, &oxmcp_vfs::tool_input(args)?)?;
     write_result(
         &bytes,
         pretty,

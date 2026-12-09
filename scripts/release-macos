@@ -1,7 +1,8 @@
 #!/bin/bash
+# Modified in OxMCP.
 # Build the macOS release of one commit:
 #   scripts/release-macos VERSION COMMIT OUTDIR
-# OUTDIR receives mcpmount-VERSION-aarch64-apple-darwin.zip and its SHA-256 file.
+# OUTDIR receives oxmcp-VERSION-aarch64-apple-darwin.zip and its SHA-256 file.
 # The executables are built offline with vendored Rust dependencies. The source
 # zip is produced by release-windows.
 # Needs Rust via rustup with the aarch64-apple-darwin target, Xcode command line
@@ -17,7 +18,7 @@ commit=$2
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 mkdir -p -- "$3"
 out=$(cd -- "$3" && pwd)
-name=mcpmount-$version
+name=oxmcp-$version
 target=aarch64-apple-darwin
 zip=$name-$target.zip
 outputs=("$zip" "$zip.sha256")
@@ -46,18 +47,18 @@ mkdir -p "$src/.cargo"
 
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$work=/build"
 export CARGO_TARGET_DIR="$work/target"
-(cd "$src" && cargo build --frozen --release --target "$target" -p mcpmount -p mcpfs)
+(cd "$src" && cargo build --frozen --release --target "$target" $(sed "s/^/-p /" scripts/release-packages | tr "\n" " "))
 
 stage=$work/stage/$name
 mkdir -p "$stage/docs" "$stage/third_party/nfs3_server"
 bin=$CARGO_TARGET_DIR/$target/release
-cp "$bin/mcpmount" "$bin/mcpfs" "$src/LICENSE" "$src/NOTICE" "$src/README.md" \
+cp "$bin/oxmcp" "$bin/oxmcp-tool" "$src/LICENSE" "$src/NOTICE" "$src/README.md" \
   "$src/THIRD-PARTY-NOTICES.txt" "$stage/"
 cp "$src/docs/macos.md" "$stage/docs/"
 cp "$src/third_party/nfs3_server/LICENSE" "$src/third_party/nfs3_server/MODIFICATIONS.md" \
   "$stage/third_party/nfs3_server/"
 
-for exe in "$stage/mcpmount" "$stage/mcpfs"; do
+for exe in "$stage/oxmcp" "$stage/oxmcp-tool"; do
   codesign --verify "$exe"
 done
 
@@ -70,7 +71,7 @@ import zipfile
 stage = Path(sys.argv[1])
 out = sys.argv[2]
 paths = {path for supplied in sys.argv[3:] for path in (supplied, os.path.realpath(supplied))}
-executables = {stage / "mcpmount", stage / "mcpfs"}
+executables = {stage / "oxmcp", stage / "oxmcp-tool"}
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
     for path in sorted(stage.rglob("*")):
         if not path.is_file():

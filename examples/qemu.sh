@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Modified in mcpmount, a project based on openai/mcpfs.
+# Modified in OxMCP.
 
 # shellcheck source=examples/build.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/build.sh"
@@ -51,9 +52,9 @@ run_qemu_demo() (
     set -euo pipefail
     local demo=$1 helper backend
     local init=$repo_root/examples/qemu-init.sh
-    local qemu=${MCPFS_DEMO_QEMU:-qemu-system-x86_64}
-    local release=${MCPFS_DEMO_KERNEL_RELEASE:-$(uname -r)}
-    local kernel=${MCPFS_DEMO_KERNEL:-/boot/vmlinuz-$release}
+    local qemu=${OXMCP_DEMO_QEMU:-qemu-system-x86_64}
+    local release=${OXMCP_DEMO_KERNEL_RELEASE:-$(uname -r)}
+    local kernel=${OXMCP_DEMO_KERNEL:-/boot/vmlinuz-$release}
     local dependency work guest socket pid='' attempt memory=1G
     if [[ $(uname -sm) != 'Linux x86_64' ]]; then
         printf 'This demo uses an x86-64 Linux guest on an x86-64 Linux host\n' >&2
@@ -66,13 +67,13 @@ run_qemu_demo() (
         fi
     done
     if [[ ! -r "$kernel" ]]; then
-        printf 'Set MCPFS_DEMO_KERNEL to a readable kernel image for %s\n' "$release" >&2
+        printf 'Set OXMCP_DEMO_KERNEL to a readable kernel image for %s\n' "$release" >&2
         return 1
     fi
 
-    backend=$(build_demo_binary mcpfs-virtiofs)
-    helper=$(build_demo_binary mcpfs)
-    work=$(mktemp -d /tmp/mcpfs-demo.XXXXXXXX)
+    backend=$(build_demo_binary oxmcp-virtiofs)
+    helper=$(build_demo_binary oxmcp-tool)
+    work=$(mktemp -d /tmp/oxmcp-demo.XXXXXXXX)
     guest=$work/guest
     socket=$work/mcp.sock
     # shellcheck disable=SC2317
@@ -91,7 +92,7 @@ run_qemu_demo() (
     install -m 0644 -- "$demo" "$guest/demo.sh"
     copy_guest_program "$guest" "$(command -v busybox)" bin/busybox
     copy_guest_program "$guest" /bin/bash bin/bash
-    copy_guest_program "$guest" "$helper" usr/local/bin/mcpfs
+    copy_guest_program "$guest" "$helper" usr/local/bin/oxmcp-tool
     copy_guest_modules "$guest" "$release"
     (cd -- "$guest" && find . -print0 | cpio --quiet --null -o -H newc | gzip -1) > "$work/initramfs.gz"
 
@@ -119,5 +120,5 @@ run_qemu_demo() (
         -device vhost-user-fs-pci,chardev=vfs,tag=mcp \
         -kernel "$kernel" -initrd "$work/initramfs.gz" \
         -append 'console=ttyS0 rdinit=/init panic=1 loglevel=4' | tee "$work/guest.log"
-    grep -q '^MCPFS_DEMO_PASSED' "$work/guest.log"
+    grep -q '^OXMCP_DEMO_PASSED' "$work/guest.log"
 )
