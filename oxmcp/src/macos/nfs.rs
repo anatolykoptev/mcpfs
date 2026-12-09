@@ -15,7 +15,7 @@ use nfs3_server::vfs::{
     DirEntryPlus, FileHandleU64, NextResult, NfsReadFileSystem, ReadDirPlusIterator, ReadResult,
 };
 use oxmcp_ioctl::lookup::{Command, DIRECTORY, OpenName};
-use oxmcp_vfs::{Attr, FileKind, FsError, InodeKind, Vfs};
+use oxmcp_vfs::{Attr, FileKind, FsError, InodeKind, Vfs, View};
 use tokio::sync::{Notify, Semaphore, TryAcquireError, watch};
 
 use super::calls::{ACK_ID, Calls, DIRECTORY_ID};
@@ -285,8 +285,9 @@ pub struct Adapter {
 
 impl Adapter {
     pub fn new(vfs: Arc<Vfs>) -> Result<Self, FsError> {
+        let view = vfs.view();
         let ids = Ids::build(|ino| {
-            vfs.readdir(ino, 2).map(|entries| {
+            view.readdir(ino, 2).map(|entries| {
                 entries.map(|entry| (entry.ino, entry.name.as_bytes().to_vec(), entry.kind))
             })
         })?;
@@ -321,10 +322,15 @@ impl Adapter {
         self.snapshots.lock().unwrap().clear();
     }
 
-    async fn snapshot(&self, ino: u64, read: bool) -> Result<SnapshotReply<Snapshot>, nfsstat3> {
+    async fn snapshot(
+        &self,
+        view: &Arc<View>,
+        ino: u64,
+        read: bool,
+    ) -> Result<SnapshotReply<Snapshot>, nfsstat3> {
         let request_timeout = self
             .vfs
-            .fetch_request_timeout(ino)
+            .fetch_request_timeout(view, ino)
             .map_err(filesystem_error)?;
         let cap = |window: Duration| request_timeout.map_or(window, |timeout| window.min(timeout));
         let hold_until = Instant::now() + cap(HOLD);
@@ -364,7 +370,7 @@ impl Adapter {
                 let fetch = if resource {
                     Some(
                         self.fetches
-                            .submit(deadline, open_snapshot(self.vfs.clone(), ino))?,
+                            .submit(deadline, open_snapshot(self.vfs.clone(), view.clone(), ino))?,
                     )
                 } else {
                     None
@@ -377,6 +383,7 @@ impl Adapter {
                 }
                 let fetching = slot.clone();
                 let vfs = self.vfs.clone();
+                let view = view.clone();
                 let mut stop = stop.clone();
                 tokio::spawn(async move {
                     let result = tokio::select! {
@@ -385,7 +392,7 @@ impl Adapter {
                         result = async {
                             match fetch {
                                 Some(fetch) => fetch.await,
-                                None => open_snapshot(vfs, ino).await,
+                                None => open_snapshot(vfs, view, ino).await,
                             }
                         } => result,
                     };
@@ -437,9 +444,9 @@ impl Adapter {
         }
     }
 
-    fn listing_attrs(&self, id: u64, ino: u64) -> Result<Option<fattr3>, nfsstat3> {
-        if !self.is_resource(ino)? {
-            return self.attrs(id, ino, None).map(Some);
+    fn listing_attrs(&self, view: &View, id: u64, ino: u64) -> Result<Option<fattr3>, nfsstat3> {
+        if !self.is_resource(view, ino)? {
+            return self.attrs(view, id, ino, None).map(Some);
         }
         let Some(slot) = self.snapshots.lock().unwrap().get(&ino).cloned() else {
             return Ok(None);
@@ -448,12 +455,12 @@ impl Adapter {
         snapshot
             .map(|snapshot| {
                 slot.after_disclosure(&snapshot);
-                self.attrs(id, ino, Some(snapshot.fh))
+                self.attrs(view, id, ino, Some(snapshot.fh))
             })
             .transpose()
     }
 
-    fn attrs(&self, id: u64, ino: u64, fh: Option<u64>) -> Result<fattr3, nfsstat3> {
+    fn attrs(&self, view: &View, id: u64, ino: u64, fh: Option<u64>) -> Result<fattr3, nfsstat3> {
         let Attr {
             size,
             perm,
@@ -462,7 +469,7 @@ impl Adapter {
             timestamp,
             modified,
             ..
-        } = self.vfs.attr(ino, fh).map_err(filesystem_error)?;
+        } = self.vfs.attr(view, ino, fh).map_err(filesystem_error)?;
         let mut attr = self.attributes(id, kind, size, perm.into());
         attr.nlink = if kind == FileKind::Directory {
             nlink
@@ -496,14 +503,15 @@ impl Adapter {
         }
     }
 
-    fn is_resource(&self, ino: u64) -> Result<bool, nfsstat3> {
+    fn is_resource(&self, view: &View, ino: u64) -> Result<bool, nfsstat3> {
         Ok(matches!(
-            self.vfs.inode_kind(ino).map_err(filesystem_error)?,
+            view.inode_kind(ino).map_err(filesystem_error)?,
             InodeKind::Resource | InodeKind::SkillFile
         ))
     }
 
     async fn lookup_id(&self, dir: u64, name: &[u8]) -> Result<u64, nfsstat3> {
+        let view = self.vfs.view();
         if dir < DIRECTORY_ID {
             return if dir == ROOT && name == DIRECTORY.as_bytes() {
                 Ok(DIRECTORY_ID)
@@ -530,13 +538,13 @@ impl Adapter {
         if dir == DIRECTORY_ID {
             let open = OpenName::parse(name).ok_or(NFS3ERR_NOENT)?;
             let ino = self.ids.entry(open.tool)?.ino;
-            if self.vfs.inode_kind(ino).map_err(filesystem_error)? != InodeKind::Tool {
+            if view.inode_kind(ino).map_err(filesystem_error)? != InodeKind::Tool {
                 return Err(NFS3ERR_NOENT);
             }
             return self.calls.open(open, ino);
         }
         let command = Command::parse(name).ok_or(NFS3ERR_NOENT)?;
-        self.calls.command(&self.vfs, dir, command).await
+        self.calls.command(&self.vfs, &view, dir, command).await
     }
 
     async fn read_id(
@@ -545,6 +553,7 @@ impl Adapter {
         offset: u64,
         count: u32,
     ) -> Result<(post_op_attr, Vec<u8>, bool), nfsstat3> {
+        let view = self.vfs.view();
         let count = count.min(MAX_READ);
         let (attr, bytes, include_attr) = if id < DIRECTORY_ID {
             let entry = self.ids.entry(id)?;
@@ -554,11 +563,11 @@ impl Adapter {
             let SnapshotReply {
                 snapshot,
                 attributes,
-            } = self.snapshot(entry.ino, true).await?;
-            let attr = self.attrs(id, entry.ino, Some(snapshot.fh))?;
+            } = self.snapshot(&view, entry.ino, true).await?;
+            let attr = self.attrs(&view, id, entry.ino, Some(snapshot.fh))?;
             let bytes = self
                 .vfs
-                .read(entry.ino, snapshot.fh, offset, count)
+                .read(&view, entry.ino, snapshot.fh, offset, count)
                 .map_err(filesystem_error)?;
             (attr, bytes.as_ref().to_vec(), attributes)
         } else if Calls::is_result(id) {
@@ -617,13 +626,14 @@ impl NfsReadFileSystem for NfsAdapter {
         let id = handle.as_u64();
         let fs = &self.0;
         if id < DIRECTORY_ID {
+            let view = fs.vfs.view();
             let ino = fs.ids.entry(id)?.ino;
-            let snapshot = if fs.is_resource(ino)? {
-                Some(fs.snapshot(ino, false).await?.snapshot.fh)
+            let snapshot = if fs.is_resource(&view, ino)? {
+                Some(fs.snapshot(&view, ino, false).await?.snapshot.fh)
             } else {
                 None
             };
-            return fs.attrs(id, ino, snapshot);
+            return fs.attrs(&view, id, ino, snapshot);
         }
         if Calls::is_result(id) {
             return fs.calls.result(id, false, |packet| {
@@ -680,6 +690,7 @@ impl NfsReadFileSystem for NfsAdapter {
         };
         Ok(Entries {
             adapter: &self.0,
+            view: self.0.vfs.view(),
             children,
         })
     }
@@ -710,6 +721,7 @@ impl NfsReadFileSystem for NfsAdapter {
 
 struct Entries<'a> {
     adapter: &'a Adapter,
+    view: Arc<View>,
     children: Listing,
 }
 
@@ -719,7 +731,10 @@ impl Entries<'_> {
         let (name, name_attributes) = if id < DIRECTORY_ID {
             let target = self.adapter.ids.entry(id)?;
             let name = dot.map_or(target.name.as_slice(), |name| name).to_vec();
-            (name, self.adapter.listing_attrs(id, target.ino)?)
+            (
+                name,
+                self.adapter.listing_attrs(&self.view, id, target.ino)?,
+            )
         } else {
             let attr = self.adapter.attributes(id, FileKind::Directory, 0, 0o500);
             (dot.unwrap().to_vec(), Some(attr))
@@ -746,8 +761,8 @@ impl ReadDirPlusIterator<FileHandleU64> for Entries<'_> {
     }
 }
 
-async fn open_snapshot(vfs: Arc<Vfs>, ino: u64) -> FetchResult {
-    let opened = vfs.open(ino).await.map_err(filesystem_error)?;
+async fn open_snapshot(vfs: Arc<Vfs>, view: Arc<View>, ino: u64) -> FetchResult {
+    let opened = vfs.open(&view, ino).await.map_err(filesystem_error)?;
     Ok(Arc::new(Snapshot {
         vfs,
         ino,

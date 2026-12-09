@@ -12,6 +12,7 @@ use fuse_backend_rs::api::filesystem::FileSystem;
 use fuse_backend_rs::api::server::{MAX_BUFFER_SIZE, Server};
 use fuse_backend_rs::transport::{FuseBuf, Reader, VirtioFsWriter, Writer};
 use oxmcp_ioctl::{FRAME, Prepared, RUN, Run};
+use oxmcp_vfs::View;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
 use vhost::vhost_user::{Error as VhostError, Listener};
@@ -63,8 +64,8 @@ struct Job {
 }
 
 enum Action {
-    Open(u64),
-    Invoke(Run),
+    Open(Arc<View>, u64),
+    Invoke(Arc<View>, Run),
 }
 
 enum Dispatch {
@@ -230,7 +231,8 @@ impl Backend {
                 return job.error(&header, libc::EINVAL);
             }
             let request: OpenIn = body.read_obj()?;
-            if let Err(error) = self.fs.check_open(&header, request.flags) {
+            let view = self.fs.vfs.view();
+            if let Err(error) = self.fs.check_open(&view, &header, request.flags) {
                 return job.error(&header, error);
             }
             let Ok(slot) = self.opens.clone().try_acquire_owned() else {
@@ -239,7 +241,7 @@ impl Backend {
             return Ok(Dispatch::Deferred(
                 header.unique,
                 slot,
-                Action::Open(header.nodeid),
+                Action::Open(view, header.nodeid),
             ));
         }
         if header.opcode == Opcode::Ioctl as u32 {
@@ -262,8 +264,10 @@ impl Backend {
             } else {
                 None
             };
+            let view = self.fs.vfs.view();
             return match self.fs.ioctls.prepare(
                 &self.fs.vfs,
+                &view,
                 header.nodeid,
                 request.fh,
                 request.cmd,
@@ -273,7 +277,7 @@ impl Backend {
                 Ok(Prepared::Run(run)) => Ok(Dispatch::Deferred(
                     header.unique,
                     slot.expect("RUN has an execution slot"),
-                    Action::Invoke(run),
+                    Action::Invoke(view, run),
                 )),
                 Ok(Prepared::Reply(bytes)) => job
                     .reply(header.unique, Ok((IoctlOut::default(), bytes.as_slice())))
@@ -360,8 +364,8 @@ impl Backend {
                 self.fs.runtime.spawn(async move {
                     let _slot = slot;
                     match action {
-                        Action::Open(inode) => {
-                            let result = fs.open_file(inode).await;
+                        Action::Open(view, inode) => {
+                            let result = fs.open_file(&view, inode).await;
                             let current = fs.epoch.lock().unwrap();
                             let sent = *current == epoch
                                 && job.finish(|| {
@@ -371,8 +375,8 @@ impl Backend {
                                 fs.ioctls.release(&fs.vfs, inode, open.fh);
                             }
                         }
-                        Action::Invoke(run) => {
-                            let result = run.execute(&fs.vfs).await;
+                        Action::Invoke(view, run) => {
+                            let result = run.execute(&fs.vfs, &view).await;
                             let current = fs.epoch.lock().unwrap();
                             if *current == epoch {
                                 job.finish(|| {
