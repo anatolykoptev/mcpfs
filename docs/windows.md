@@ -3,6 +3,68 @@
 
 OxMCP's native Windows adapter, which comes from mcpmount, is built on [WinFsp](https://github.com/winfsp/winfsp) (Windows File System Proxy, Copyright (C) Bill Zissimopoulos) and added to the openai/mcpfs code. The Linux adapters (FUSE and virtio-fs) use the upstream layout, scripts and ioctl ABI.
 
+**Status: unverified.** The Windows adapter comes from mcpmount. The OxMCP CI does not yet build or run it, and this project has not run the live WinFsp tests on a Windows machine. Treat it as a source build for evaluation.
+
+## Install and quick start
+
+Install the [WinFsp 2.x runtime](https://winfsp.dev/rel/), stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and LLVM. Build both executables and keep `oxmcp.exe` and `oxmcp-tool.exe` in the same directory.
+
+```powershell
+$env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
+cargo build --locked --release -p oxmcp -p oxmcp-tool
+.\target\release\oxmcp.exe mount https://developers.openai.com/mcp M:
+```
+
+Use a free drive letter or a new directory inside an existing directory on NTFS. The volume is read-only and the mount runs in the foreground. Press Ctrl+C to unmount. Run tools from a second terminal in the same Windows session.
+
+```powershell
+& 'M:\tools\search_openai_docs' --query 'Responses API streaming' --limit=1
+& 'M:\tools\list_api_endpoints' --help
+```
+
+```bash
+/m/tools/search_openai_docs --query 'Responses API streaming' --limit=1
+/m/tools/list_api_endpoints --help
+```
+
+Use `CreateNoWindow` in PowerShell to run the mount in the background without opening a console window. This example uses the bundled test server and Python 3.11. Run it from the repository root with `M:` free.
+
+```powershell
+$start = [Diagnostics.ProcessStartInfo]::new()
+$start.FileName = (Resolve-Path '.\target\release\oxmcp.exe').Path
+$start.Arguments = 'mount stdio:// M: -- py -3.11 -X utf8 tests\mcp_server.py'
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$mount = [Diagnostics.Process]::Start($start)
+
+try {
+    $ready = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath 'M:\search.exe')) {
+        if ($mount.HasExited) { throw "Mount exited with code $($mount.ExitCode)" }
+        if ($ready.Elapsed.TotalSeconds -ge 30) { throw 'Mount readiness timed out' }
+        Start-Sleep -Milliseconds 100
+    }
+
+    # Run tools here while the mount is ready.
+    & $start.FileName unmount $mount.Id
+    if ($LASTEXITCODE -ne 0) { throw "Unmount failed with code $LASTEXITCODE" }
+    if (-not $mount.WaitForExit(10000)) { throw 'Mount shutdown timed out' }
+    if ($mount.ExitCode -ne 0) { throw "Mount exited with code $($mount.ExitCode)" }
+} finally {
+    if (-not $mount.HasExited) {
+        $mount.Kill()
+        [void]$mount.WaitForExit(5000)
+    }
+    $mount.Dispose()
+}
+```
+
+Tools and search use `.exe` files. Names are case-insensitive, Windows-reserved names and characters are escaped, and merged names use `~` between the server and the name. Extended-attribute metadata is unavailable on Windows. Run a tool with `--help` for its arguments. The sections below describe Windows naming, mount options, and limits.
+
+In cmd.exe use `tools\foo.exe`. In Git Bash use `./tools/foo.exe`. In a local test by the mcpmount author with default settings, two command-line coding tools, one using `pwsh` in its default Windows sandbox and one using Git Bash, found the mounted tools, read their `--help`, and ran them.
+
+For positional JSON, PowerShell 7.3 and later with default settings accept `'{"foo":17}'`. Windows PowerShell 5.1, PowerShell 7.0 to 7.2 with default settings, and later versions with `$PSNativeCommandArgumentPassing = 'Legacy'` need the inner quotes escaped when passing the argument to a native executable, as in `& 'M:\tools\do_stuff.exe' '{\"foo\":17}'` with the test server.
+
 ## Pieces
 
 | Piece | Linux | Windows |

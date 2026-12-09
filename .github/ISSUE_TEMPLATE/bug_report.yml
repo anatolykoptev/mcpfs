@@ -1,0 +1,86 @@
+name: Bug report
+description: Something in OxMCP isn't working as expected.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first. Suspected vulnerabilities go through [private vulnerability reporting](https://github.com/anatolykoptev/oxmcp/security/advisories/new), not here.
+  - type: input
+    id: version
+    attributes:
+      label: OxMCP version
+      description: Run `oxmcp --version`.
+      placeholder: e.g. 0.4.0
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Install method
+      options:
+        - Homebrew
+        - Release archive
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+      description: Include the CPU architecture.
+      placeholder: e.g. macOS 26.1 arm64, Ubuntu 24.04 x86_64, Windows 11
+    validations:
+      required: true
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Mount backend
+      options:
+        - FUSE (Linux)
+        - virtio-fs (Linux guest)
+        - NFS (macOS)
+        - WinFsp (Windows)
+    validations:
+      required: true
+  - type: dropdown
+    id: server
+    attributes:
+      label: MCP server URL type
+      description: How the mounted server is reached. Do not paste URLs that contain credentials.
+      options:
+        - https:// (streamable HTTP)
+        - http:// on loopback
+        - stdio://
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: What went wrong, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The full `oxmcp mount` command with tokens removed, the tool or resource you used, and the steps that trigger the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log output
+      description: |
+        The stderr of the `oxmcp mount` process. Remove tokens and private URLs first.
+        Write N/A if there's nothing relevant, for example when you found the bug by reading the code.
+      render: shell
+    validations:
+      required: true
+  - type: checkboxes
+    id: latest
+    attributes:
+      label: Latest release
+      options:
+        - label: I'm on the latest OxMCP release, or I've checked that the problem still happens on it.
+          required: true

@@ -3,6 +3,37 @@
 
 On macOS oxmcp uses the NFS client built into the system. `oxmcp` serves a read-only NFSv3 export over a private Unix socket and mounts it with `/sbin/mount_nfs` as the current user. It needs no kernel extension, no macFUSE and no administrator rights. Mounting needs macOS 26 or later, the first release with `funmount`. It was tested on macOS 27 on Apple silicon. The layout, the Bash tool scripts and the search command are the Linux ones.
 
+## Install and quick start
+
+OxMCP mounts through the NFS client built into macOS, so it needs no kernel extension, macFUSE or administrator rights. It needs macOS 26 or later and was tested on macOS 27 on Apple silicon. Install it with `brew install anatolykoptev/ox/oxmcp`, or download the macOS archive from [Releases](https://github.com/anatolykoptev/oxmcp/releases) with `curl -LO` and keep `oxmcp` and `oxmcp-tool` in the same directory. macOS refuses to run binaries from an archive downloaded with a browser until you run `xattr -d com.apple.quarantine oxmcp oxmcp-tool`. The commands below use the paths of a source build.
+
+To build from source, install the Xcode command line tools and stable Rust.
+
+```bash
+cargo build --locked --release -p oxmcp -p oxmcp-tool
+target/release/oxmcp mount https://developers.openai.com/mcp ~/openai-docs
+```
+
+The mountpoint is an empty directory that you own, or a new directory that oxmcp creates and removes. The volume is read-only and the mount runs in the foreground. Press Ctrl+C to unmount. Run tools from a second terminal, as on Linux.
+
+```bash
+ls ~/openai-docs/tools
+~/openai-docs/tools/search_openai_docs --query 'Responses API streaming' --limit=1
+~/openai-docs/search 'streaming'
+```
+
+To run the mount in the background, start it with `&` and stop it with `oxmcp unmount PID` or `umount MOUNTPOINT`. This example uses the bundled test server. Run it from the repository root.
+
+```bash
+target/release/oxmcp mount stdio:// ~/mcp-demo -- python3 tests/mcp_server.py &
+pid=$!
+until [ -e ~/mcp-demo/search ]; do kill -0 "$pid" || break; sleep 0.1; done
+~/mcp-demo/tools/do_stuff --help
+target/release/oxmcp unmount "$pid"
+```
+
+Tools are the Linux Bash scripts. `oxmcp-tool` calls them through the mounted file system itself, so they also work in sandboxes that deny network and socket access. In a local test, a command-line coding tool ran them inside its sandbox, which denied network access. The macOS NFS client reads a file only up to its reported size, so OxMCP reads a resource when its size is requested, and `ls`, `stat` or Finder can fetch the resources they list. After NFS answers "try again later", an accepted fetch can continue until `--request-timeout` (5 seconds by default, capped at 34 seconds including the wait for a slot). If the fetch queue is full, a later retry can start the fetch. For a server that takes about 16 seconds, use `oxmcp mount --request-timeout 25 URI MOUNTPOINT`. Names are case-sensitive and extended attributes are unavailable. The sections below describe the macOS design, limits and tool calls.
+
 ## Pieces
 
 | Piece | Linux | macOS |
