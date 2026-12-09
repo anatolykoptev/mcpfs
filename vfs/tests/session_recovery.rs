@@ -59,17 +59,22 @@ async fn mount(port: u16) -> (std::sync::Arc<Vfs>, Sessions, u64) {
     let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
         .await
         .unwrap();
-    let tools = vfs.lookup(ROOT, "tools".as_ref()).unwrap().ino;
-    let tool = vfs.lookup(tools, "do_stuff".as_ref()).unwrap().ino;
+    let view = vfs.view();
+    let tools = vfs.lookup(&view, ROOT, "tools".as_ref()).unwrap().ino;
+    let tool = vfs.lookup(&view, tools, "do_stuff".as_ref()).unwrap().ino;
     (vfs, sessions, tool)
 }
 
 /// Call `do_stuff` once; true when the server's answer came back as a result.
 async fn call(vfs: &Vfs, tool: u64) -> bool {
-    let fh = vfs.open(tool).await.unwrap().fh;
-    let outcome = timeout(Duration::from_secs(20), vfs.invoke(tool, fh, Map::new()))
-        .await
-        .expect("call hung");
+    let view = vfs.view();
+    let fh = vfs.open(&view, tool).await.unwrap().fh;
+    let outcome = timeout(
+        Duration::from_secs(20),
+        vfs.invoke(&view, tool, fh, Map::new()),
+    )
+    .await
+    .expect("call hung");
     vfs.release(tool, fh);
     match outcome {
         Ok(out) => {

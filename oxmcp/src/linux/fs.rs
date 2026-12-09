@@ -74,14 +74,15 @@ fn xattr(reply: ReplyXattr, size: u32, bytes: &[u8]) {
 
 impl Filesystem for Mount {
     fn lookup(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        match self.vfs.lookup(parent, name) {
+        let view = self.vfs.view();
+        match self.vfs.lookup(&view, parent, name) {
             Ok(attr) => reply.entry(&TTL, &self.file_attr(attr), 0),
             Err(error) => reply.error(errno(error)),
         }
     }
 
     fn getattr(&mut self, _: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
-        match self.vfs.attr(ino, fh) {
+        match self.vfs.attr(&self.vfs.view(), ino, fh) {
             Ok(attr) => reply.attr(&TTL, &self.file_attr(attr)),
             Err(error) => reply.error(errno(error)),
         }
@@ -98,7 +99,8 @@ impl Filesystem for Mount {
         let Ok(offset) = usize::try_from(offset) else {
             return reply.error(libc::EINVAL);
         };
-        let entries = match self.vfs.readdir(ino, offset) {
+        let view = self.vfs.view();
+        let entries = match view.readdir(ino, offset) {
             Ok(entries) => entries,
             Err(error) => return reply.error(errno(error)),
         };
@@ -120,8 +122,9 @@ impl Filesystem for Mount {
             return reply.error(libc::EROFS);
         }
         let vfs = self.vfs.clone();
+        let view = vfs.view();
         self.runtime.spawn(async move {
-            match vfs.open(ino).await {
+            match vfs.open(&view, ino).await {
                 Ok(opened) => {
                     let flags = if opened.immutable {
                         fuser::consts::FOPEN_KEEP_CACHE
@@ -149,7 +152,7 @@ impl Filesystem for Mount {
         let Ok(offset) = u64::try_from(offset) else {
             return reply.error(libc::EINVAL);
         };
-        match self.vfs.read(ino, fh, offset, size) {
+        match self.vfs.read(&self.vfs.view(), ino, fh, offset, size) {
             Ok(bytes) => {
                 self.runtime
                     .spawn_blocking(move || reply.data(bytes.as_ref()));
@@ -173,14 +176,15 @@ impl Filesystem for Mount {
     }
 
     fn getxattr(&mut self, _: &Request<'_>, ino: u64, name: &OsStr, size: u32, reply: ReplyXattr) {
-        match self.vfs.getxattr(ino, name) {
+        let view = self.vfs.view();
+        match self.vfs.getxattr(&view, ino, name) {
             Ok(bytes) => xattr(reply, size, bytes.as_ref()),
             Err(error) => reply.error(errno(error)),
         }
     }
 
     fn listxattr(&mut self, _: &Request<'_>, ino: u64, size: u32, reply: ReplyXattr) {
-        match listxattr(&self.vfs, ino) {
+        match listxattr(&self.vfs, &self.vfs.view(), ino) {
             Ok(bytes) => xattr(reply, size, &bytes),
             Err(error) => reply.error(error),
         }
@@ -197,12 +201,16 @@ impl Filesystem for Mount {
         output: u32,
         reply: ReplyIoctl,
     ) {
-        match self.ioctls.prepare(&self.vfs, ino, fh, cmd, input, output) {
+        let view = self.vfs.view();
+        match self
+            .ioctls
+            .prepare(&self.vfs, &view, ino, fh, cmd, input, output)
+        {
             Ok(Prepared::Reply(bytes)) => reply.ioctl(0, &bytes),
             Ok(Prepared::Run(run)) => {
                 let vfs = self.vfs.clone();
                 self.runtime.spawn(async move {
-                    match run.execute(&vfs).await {
+                    match run.execute(&vfs, &view).await {
                         Ok(status) => reply.ioctl(status, &[]),
                         Err(error) => reply.error(error),
                     }

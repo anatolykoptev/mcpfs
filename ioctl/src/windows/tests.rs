@@ -173,16 +173,21 @@ async fn mounted_descriptor_and_invocation_use_the_same_open_context() {
     )
     .await
     .unwrap();
-    let tools = vfs.lookup(ROOT, OsStr::new("Tools")).unwrap();
+    let view = vfs.view();
+    let tools = vfs.lookup(&view, ROOT, OsStr::new("Tools")).unwrap();
     let ino = vfs
-        .lookup(tools.ino, OsStr::new("DO_STUFF.EXE"))
+        .lookup(&view, tools.ino, OsStr::new("DO_STUFF.EXE"))
         .unwrap()
         .ino;
-    assert_eq!(vfs.inode_kind(ino), Ok(InodeKind::Tool));
-    let fh = vfs.open(ino).await.unwrap().fh;
-    assert_eq!(vfs.read(ino, fh, 0, 16).unwrap().as_ref(), b"MZ shim");
+    assert_eq!(view.inode_kind(ino), Ok(InodeKind::Tool));
+    let fh = vfs.open(&view, ino).await.unwrap().fh;
+    assert_eq!(
+        vfs.read(&view, ino, fh, 0, 16).unwrap().as_ref(),
+        b"MZ shim"
+    );
     let control = OpenControl::new(
         vfs.clone(),
+        &view,
         ino,
         fh,
         Handle::current(),

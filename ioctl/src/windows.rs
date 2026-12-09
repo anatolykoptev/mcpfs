@@ -4,7 +4,7 @@ use std::future::Future;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use oxmcp_vfs::{FsError, ToolOutput, Vfs};
+use oxmcp_vfs::{FsError, ToolOutput, Vfs, View};
 use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, oneshot};
@@ -217,8 +217,10 @@ impl OpenControl {
     ///
     /// The runtime must keep running while the filesystem serves opens. Share the byte budget
     /// and both semaphores among all controls on a mount.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         vfs: Arc<Vfs>,
+        view: &View,
         ino: u64,
         fh: u64,
         runtime: Handle,
@@ -226,8 +228,8 @@ impl OpenControl {
         wait_slots: Arc<Semaphore>,
         parse_slots: Arc<Semaphore>,
     ) -> Result<Self, FsError> {
-        let descriptor = vfs.open_descriptor(ino, fh)?;
-        let tool = vfs.inode_kind(ino)? == oxmcp_vfs::InodeKind::Tool;
+        let descriptor = vfs.open_descriptor(view, ino, fh)?;
+        let tool = view.inode_kind(ino)? == oxmcp_vfs::InodeKind::Tool;
         Ok(Self {
             vfs,
             ino,
@@ -274,12 +276,14 @@ impl OpenControl {
             }
             RUN if input.is_empty() && output.len() == 4 => {
                 let (vfs, ino, fh) = (self.vfs.clone(), self.ino, self.fh);
+                let view = vfs.view();
                 let result = self.exchange.start(
                     &self.runtime,
                     &self.budget,
                     self.parse_slots.clone(),
                     move |arguments, cancelled| async move {
-                        vfs.invoke_cancellable(ino, fh, arguments, cancelled).await
+                        vfs.invoke_cancellable(&view, ino, fh, arguments, cancelled)
+                            .await
                     },
                 )?;
                 output.copy_from_slice(&result.to_le_bytes());
