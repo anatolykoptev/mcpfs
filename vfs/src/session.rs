@@ -192,6 +192,38 @@ impl Server {
             .count()
     }
 
+    /// Refuse to send a bearer token where it can be read or doubled: over plain `http://` to a
+    /// non-loopback host, or next to credentials embedded in the URL. `static_token` is a token
+    /// already read from the environment. Runs before any connection.
+    fn check_bearer_transport(&self, static_token: bool) -> Result<()> {
+        if self.uri == "stdio://" || !(static_token || self.token_source_count() > 0) {
+            return Ok(());
+        }
+        let label = self.name.as_deref().unwrap_or("MCP server");
+        // An unparseable URI is reported by connect.
+        let Ok(url) = url::Url::parse(&self.uri) else {
+            return Ok(());
+        };
+        ensure!(
+            url.username().is_empty() && url.password().is_none(),
+            "{label}: a bearer token cannot be combined with credentials in the server URL"
+        );
+        if url.scheme() == "http" {
+            let loopback = match url.host() {
+                Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                None => false,
+            };
+            ensure!(
+                loopback,
+                "{label}: refusing to send a bearer token over plain http to {}; use https (http is only allowed for loopback hosts)",
+                url.host_str().unwrap_or("?")
+            );
+        }
+        Ok(())
+    }
+
     /// Fail at startup, before any network I/O, when the token file is unusable.
     /// Later requests read the file again, so a rotated token needs no remount.
     #[cfg(unix)]
@@ -500,6 +532,9 @@ pub(crate) async fn start_servers(
         .iter()
         .map(Server::bearer_token)
         .collect::<Result<_>>()?;
+    for (server, token) in servers.iter().zip(&tokens) {
+        server.check_bearer_transport(token.is_some())?;
+    }
     let token_envs = token_environment(&servers);
     let (cancel, cancelled) = watch::channel(());
     let mut pending = JoinSet::new();
@@ -1240,9 +1275,31 @@ mod tests {
         assert_eq!(policy.hidden_env(), expected);
     }
 
+    fn mount_args(extra: &[&str]) -> Vec<OsString> {
+        ["/mnt", "--server", "a", "https://example.invalid"]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(Into::into)
+            .collect()
+    }
+
     #[test]
     fn a_server_takes_exactly_one_token_source() {
-        let pairs = [
+        // The env and command pair parses on every platform.
+        let error = format!(
+            "{:#}",
+            parse_mount(&mount_args(&[
+                "--bearer-token-env",
+                "TOK",
+                "--bearer-token-command",
+                "/helper",
+            ]))
+            .err()
+            .expect("two sources must be refused")
+        );
+        assert!(error.contains("only one of"), "{error}");
+
+        let file_pairs = [
             ["--bearer-token-file", "/t", "--bearer-token-env", "TOK"],
             ["--bearer-token-env", "TOK", "--bearer-token-file", "/t"],
             [
@@ -1257,26 +1314,20 @@ mod tests {
                 "--bearer-token-file",
                 "/t",
             ],
-            [
-                "--bearer-token-env",
-                "TOK",
-                "--bearer-token-command",
-                "/helper",
-            ],
         ];
-        for pair in pairs {
-            let args: Vec<OsString> = ["/mnt", "--server", "a", "https://example.invalid"]
-                .into_iter()
-                .chain(pair)
-                .map(Into::into)
-                .collect();
+        for pair in file_pairs {
             let error = format!(
                 "{:#}",
-                parse_mount(&args)
+                parse_mount(&mount_args(&pair))
                     .err()
                     .expect("two sources must be refused")
             );
-            assert!(error.contains("only one of"), "{error}");
+            if cfg!(unix) {
+                assert!(error.contains("only one of"), "{error}");
+            } else {
+                // The file source does not exist here; the flag is refused first.
+                assert!(error.contains("not supported on this platform"), "{error}");
+            }
         }
         let stdio: Vec<OsString> = [
             "/mnt",
@@ -1291,6 +1342,148 @@ mod tests {
         .map(Into::into)
         .into();
         assert!(parse_mount(&stdio).is_err());
+    }
+
+    async fn start_error(extra: &[&str], uri: &str) -> String {
+        let args: Vec<OsString> = ["/mnt", "--server", "api", uri]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(Into::into)
+            .collect();
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let error = start_servers(
+            servers,
+            NamingPolicy::Posix,
+            ToolForm::bash("mcpfs"),
+            std::future::pending(),
+        )
+        .await
+        .err()
+        .expect("startup must fail: nothing serves these URLs");
+        format!("{error:#}")
+    }
+
+    #[tokio::test]
+    async fn a_bearer_token_is_refused_over_plain_http_to_a_remote_host() {
+        // The helper never runs: the transport check comes first.
+        let command = ["--bearer-token-command", "/nonexistent-helper"];
+        for uri in [
+            "http://example.invalid/mcp",
+            "http://10.1.2.3:8080/mcp",
+            "http://[2001:db8::1]/mcp",
+            "http://localhost.example.invalid/mcp",
+        ] {
+            let error = start_error(&command, uri).await;
+            assert!(
+                error.contains("api: refusing to send a bearer token over plain http"),
+                "{uri}: {error}"
+            );
+        }
+        // Loopback and https are not refused by the check (they fail later, on connect).
+        for uri in [
+            "http://127.0.0.1:1/mcp",
+            "http://127.9.9.9:1/mcp",
+            "http://localhost:1/mcp",
+            "http://LOCALHOST:1/mcp",
+            "http://[::1]:1/mcp",
+            "https://127.0.0.1:1/mcp",
+            "https://example.invalid/mcp",
+        ] {
+            let error = start_error(&command, uri).await;
+            assert!(!error.contains("plain http"), "{uri}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bearer_token_cannot_be_combined_with_url_credentials() {
+        let command = ["--bearer-token-command", "/nonexistent-helper"];
+        for uri in [
+            "https://user:hunter2@example.invalid/mcp",
+            "http://user@127.0.0.1:1/mcp",
+        ] {
+            let error = start_error(&command, uri).await;
+            assert!(
+                error.contains("api: a bearer token cannot be combined"),
+                "{uri}: {error}"
+            );
+            assert!(!error.contains("hunter2"), "{error}");
+        }
+        // Without a token source the URL is the caller's business.
+        let error = start_error(&[], "http://user:pw@127.0.0.1:1/mcp").await;
+        assert!(!error.contains("bearer token"), "{error}");
+    }
+
+    /// The handshake of a mount started with a token file reaches the server with the file's
+    /// token in exactly one Authorization header: the file source survives the hand-off from
+    /// `Server::auth` through `mcp::connect` into the HTTP client.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_mounted_token_file_authorizes_the_first_request() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "handshake-token\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(read, 0);
+                seen.extend_from_slice(&chunk[..read]);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&seen).to_lowercase()
+        };
+        let extra = ["--bearer-token-file", path.to_str().unwrap()];
+        let start = start_error(&extra, &uri);
+        // Only the first request matters; startup may keep retrying after it.
+        let headers = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::select! {
+                headers = serve => headers,
+                error = start => panic!("startup ended before any request: {error}"),
+            }
+        })
+        .await
+        .expect("the first request must arrive");
+        assert_eq!(
+            headers.matches("\r\nauthorization:").count(),
+            1,
+            "{headers}"
+        );
+        assert!(
+            headers.contains("\r\nauthorization: bearer handshake-token\r\n"),
+            "{headers}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_file_is_refused_over_plain_http_to_a_remote_host() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "fixture-token\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = start_error(
+            &["--bearer-token-file", path.to_str().unwrap()],
+            "http://example.invalid/mcp",
+        )
+        .await;
+        assert!(
+            error.contains("api: refusing to send a bearer token over plain http"),
+            "{error}"
+        );
+        assert!(!error.contains("fixture-token"), "{error}");
     }
 
     #[cfg(unix)]

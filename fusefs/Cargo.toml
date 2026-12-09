@@ -14,5 +14,5 @@ libc.workspace = true
 mcpfs = { path = ".." }
 mcpfs-ioctl = { path = "../ioctl" }
 mcpfs-vfs = { path = "../vfs" }
-nix = { version = "0.29", features = ["user"] }
+nix.workspace = true
 tokio.workspace = true
