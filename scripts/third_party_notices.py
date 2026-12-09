@@ -110,7 +110,7 @@ def main(src, out, target):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--target", choices=(WINDOWS, MACOS), default=WINDOWS, metavar="TRIPLE",
+    parser.add_argument("--target", default=WINDOWS, metavar="TRIPLE",
                         help="release target (default: %(default)s)")
     parser.add_argument("source_dir", metavar="SOURCE_DIR")
     parser.add_argument("output_file", metavar="OUTPUT_FILE")
