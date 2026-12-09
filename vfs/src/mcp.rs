@@ -410,8 +410,11 @@ pub(crate) async fn connect(
         }
         None => None,
     };
-    // A lost response must never cause this client to replay a side-effecting tool call.
-    config.reinit_on_expired_session = false;
+    // A POST the server refused with 404 was never dispatched, so rmcp sends it again after a new
+    // `initialize`: a restarted stateful server is reached again. A POST whose response was lost
+    // (stream broke after dispatch) is failed, never replayed: a side-effecting tool call must not
+    // run twice. vfs/tests/session_recovery.rs proves both.
+    config.reinit_on_expired_session = true;
     let transport = StreamableHttpClientTransport::with_client(
         crate::http::BoundedHttpClient::new(token_source)?,
         config,
