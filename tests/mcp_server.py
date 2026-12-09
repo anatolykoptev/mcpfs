@@ -349,17 +349,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.authorized():
             return
-        if "--request-log" in sys.argv and self.headers.get("Last-Event-ID"):
-            stale = Session.per_process and not Session.accepts(self.headers.get("Mcp-Session-Id"))
-            with open(flag_value("--request-log"), "a") as log:
-                print("GET Last-Event-ID", 404 if stale else 405, file=log)
         if (
             Session.per_process
             and self.path == "/mcp"
             and self.headers.get("Mcp-Session-Id")
             and not Session.accepts(self.headers.get("Mcp-Session-Id"))
         ):
-            self.send_error(404)
+            self.refuse_get(404)
             return
         if self.path == "/mcp" and Session.accepts(self.headers.get("Mcp-Session-Id")):
             with self.replay_lock:
@@ -370,7 +366,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(b"data: " + reply + b"\n\n")
                 return
-        self.send_error(405)
+        self.refuse_get(405)
+
+    def refuse_get(self, status):
+        """Send the refusal; a Last-Event-ID resume GET also logs the status actually sent."""
+        if "--request-log" in sys.argv and self.headers.get("Last-Event-ID"):
+            with open(flag_value("--request-log"), "a") as log:
+                print("GET Last-Event-ID", status, file=log)
+        self.send_error(status)
 
     def do_DELETE(self):
         """Close the Streamable HTTP session."""
