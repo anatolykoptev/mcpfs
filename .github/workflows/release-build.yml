@@ -107,3 +107,92 @@ jobs:
           done
           gh release upload "$TAG" "dist/${name}.tar.gz" "dist/${name}.tar.gz.sha256" \
             --repo "$GITHUB_REPOSITORY" --clobber
+
+  # Points the Homebrew tap at the release the matrix just published. Runs only when every
+  # build job succeeded, so the tap never names a release with a missing tarball.
+  bump-formula:
+    name: Bump the Homebrew formula
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read       # gh release download from this repo
+    concurrency:
+      group: bump-formula
+      cancel-in-progress: false
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Derive the version from the tag
+        run: |
+          case "$TAG" in v[0-9]*) ;; *) echo "tag $TAG is not vX.Y.Z" >&2; exit 1 ;; esac
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      # Scoped to the tap repo and to contents:write, nothing else.
+      - name: Mint a token for the tap
+        id: tap-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          repositories: homebrew-ox
+          permission-contents: write
+
+      - name: Check out the tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/homebrew-ox
+          ref: main
+          token: ${{ steps.tap-token.outputs.token }}
+          path: tap
+
+      - name: Download the published checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir sums
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir sums --pattern '*.tar.gz.sha256'
+
+      - name: Rewrite the formula
+        run: |
+          python3 -I - <<'PY'
+          import os, pathlib, re, sys
+
+          version = os.environ["VERSION"]
+          targets = [
+              "aarch64-apple-darwin",
+              "x86_64-apple-darwin",
+              "aarch64-unknown-linux-gnu",
+              "x86_64-unknown-linux-gnu",
+          ]
+          formula = pathlib.Path("tap/Formula/oxmcp.rb")
+          lines = formula.read_text().splitlines(keepends=True)
+          base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{version}"
+
+          for target in targets:
+              asset = f"oxmcp-{version}-{target}.tar.gz"
+              fields = pathlib.Path(f"sums/{asset}.sha256").read_text().split()
+              if len(fields) != 2 or fields[1] != asset or not re.fullmatch(r"[0-9a-f]{64}", fields[0]):
+                  sys.exit(f"unexpected checksum file for {asset}: {fields}")
+              hits = [i for i, l in enumerate(lines) if l.strip().startswith("url ") and f"-{target}.tar.gz" in l]
+              if len(hits) != 1 or not lines[hits[0] + 1].strip().startswith("sha256 "):
+                  sys.exit(f"formula must hold exactly one url + sha256 pair for {target}")
+              i = hits[0]
+              indent = lines[i][: len(lines[i]) - len(lines[i].lstrip())]
+              lines[i] = f'{indent}url "{base}/{asset}"\n'
+              lines[i + 1] = f'{indent}sha256 "{fields[0]}"\n'
+
+          formula.write_text("".join(lines))
+          PY
+
+      - name: Commit and push to the tap
+        working-directory: tap
+        run: |
+          if git diff --quiet; then
+            echo "formula already at ${VERSION}"
+            exit 0
+          fi
+          git config user.name "oxmcp release bot"
+          git config user.email "noreply@users.noreply.github.com"
+          git commit -am "oxmcp ${VERSION}"
+          git push origin HEAD:main
