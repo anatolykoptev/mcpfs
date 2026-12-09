@@ -1,45 +1,94 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::ready;
 use std::io;
 use std::sync::Arc;
 
 use futures::StreamExt;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, WWW_AUTHENTICATE};
-use reqwest::{Response, StatusCode};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, WWW_AUTHENTICATE,
+};
+use reqwest::{RequestBuilder, Response, StatusCode};
 use rmcp::model::{ClientJsonRpcMessage, ClientRequest, ErrorData, ServerJsonRpcMessage};
-use rmcp::transport::common::client_side_sse::BoxedSseResponse;
+use rmcp::transport::common::client_side_sse::{BoxedSseResponse, ExponentialBackoff};
 use rmcp::transport::common::http_header::{
-    EVENT_STREAM_MIME_TYPE, HEADER_SESSION_ID, JSON_MIME_TYPE,
+    EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
 };
 use rmcp::transport::streamable_http_client::{
     AuthRequiredError, InsufficientScopeError, StreamableHttpClient, StreamableHttpError,
-    StreamableHttpPostResponse,
+    StreamableHttpPostResponse, StreamableHttpResponseLimits,
 };
 use sse_stream::SseStream;
 use zeroize::Zeroizing;
 
 use crate::catalog_result::{CatalogRequests, RawMessage};
-use crate::token::TokenFile;
+use crate::credential::TokenSource;
 
 // Match the SDK's stdio frame and SSE event limits.
-const MAX_BODY: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BODY: usize = 16 * 1024 * 1024;
 
 type HttpError = StreamableHttpError<reqwest::Error>;
 type PostResponse = StreamableHttpPostResponse;
 
+/// The bearer token a request carried. Response-derived diagnostics are scrubbed of it:
+/// a server or gateway that reflects the `Authorization` header must not put it into error text.
+type Secret = Option<Zeroizing<String>>;
+
+const REDACTED: &str = "[redacted]";
+
+fn redact<'a>(text: &'a str, secret: &Secret) -> Cow<'a, str> {
+    match secret {
+        Some(secret) if !secret.is_empty() && text.contains(secret.as_str()) => {
+            Cow::Owned(text.replace(secret.as_str(), REDACTED))
+        }
+        _ => Cow::Borrowed(text),
+    }
+}
+
+/// Redact the token from the text of a JSON-RPC error: its `message` and the strings inside
+/// `data`. The envelope (`id`, `code`) and every non-error message pass through untouched.
+fn scrub_error(mut message: ServerJsonRpcMessage, secret: &Secret) -> ServerJsonRpcMessage {
+    fn scrub_value(value: &mut serde_json::Value, secret: &Secret) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let Cow::Owned(clean) = redact(text, secret) {
+                    *text = clean;
+                }
+            }
+            serde_json::Value::Array(items) => {
+                items.iter_mut().for_each(|item| scrub_value(item, secret));
+            }
+            serde_json::Value::Object(fields) => {
+                fields
+                    .values_mut()
+                    .for_each(|field| scrub_value(field, secret));
+            }
+            _ => {}
+        }
+    }
+    if let ServerJsonRpcMessage::Error(error) = &mut message {
+        if let Cow::Owned(clean) = redact(&error.error.message, secret) {
+            error.error.message = clean.into();
+        }
+        if let Some(data) = &mut error.error.data {
+            scrub_value(data, secret);
+        }
+    }
+    message
+}
+
 /// The SDK's reqwest backend buffers entire non-SSE POST responses before decoding.
-/// Keep the SDK transport worker and its GET/DELETE implementations and bound POST reads here.
+/// Keep the SDK transport worker and bound POST reads here.
 #[derive(Clone)]
 pub(crate) struct BoundedHttpClient {
     client: reqwest::Client,
     catalog: Arc<CatalogRequests>,
-    /// When set, every request reads its bearer token from this file and the SDK's own
-    /// (static) token is ignored: a rotated token needs no remount.
-    token_file: Option<Arc<TokenFile>>,
+    token_source: Option<Arc<TokenSource>>,
 }
 
 impl BoundedHttpClient {
-    pub(crate) fn new(token_file: Option<Arc<TokenFile>>) -> Result<Self, reqwest::Error> {
+    pub(crate) fn new(token_source: Option<TokenSource>) -> Result<Self, reqwest::Error> {
         Ok(Self {
             client: reqwest::Client::builder()
                 // Match the SDK's defaults. Redirects can disclose caller-supplied headers.
@@ -47,20 +96,43 @@ impl BoundedHttpClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             catalog: Arc::default(),
-            token_file,
+            token_source: token_source.map(Arc::new),
         })
     }
 
-    /// The token for one request: the file's current contents, else the SDK-supplied one.
-    /// The error names the file and the reason, never the token.
-    fn bearer(&self, supplied: Option<String>) -> Result<Option<Zeroizing<String>>, HttpError> {
-        match &self.token_file {
-            Some(file) => file
-                .read()
-                .map(Some)
-                .map_err(|error| HttpError::UnexpectedServerResponse(format!("{error:#}").into())),
-            None => Ok(supplied.map(Zeroizing::new)),
+    async fn send(&self, request: RequestBuilder) -> Result<(Response, Secret), HttpError> {
+        let command = match self.token_source.as_deref() {
+            None => return Ok((request.send().await?, None)),
+            #[cfg(unix)]
+            Some(TokenSource::File(file)) => {
+                // Read per request: a rotated token needs no remount, and a 401 needs no
+                // retry here because the next request reads the file again.
+                let token = file
+                    .read()
+                    .map_err(|error| HttpError::Io(io::Error::other(format!("{error:#}"))))?;
+                let response = request.bearer_auth(token.as_str()).send().await?;
+                return Ok((response, Some(token)));
+            }
+            Some(TokenSource::Command(command)) => command,
+        };
+        let retry = request.try_clone().ok_or_else(|| {
+            HttpError::Io(io::Error::other("could not prepare retryable HTTP request"))
+        })?;
+        let credential_error = |error| HttpError::Io(io::Error::other(format!("{error:#}")));
+        let token = command.token().await.map_err(credential_error)?;
+        let response = request.bearer_auth(&*token).send().await?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok((response, Some(Zeroizing::new(token.to_string()))));
         }
+        drop(response);
+        // A 401 rejects the request before execution. Preserve the request and
+        // session IDs and retry once, including for tools/call.
+        let token = command
+            .after_rejection(&token)
+            .await
+            .map_err(credential_error)?;
+        let response = retry.bearer_auth(&*token).send().await?;
+        Ok((response, Some(Zeroizing::new(token.to_string()))))
     }
 
     fn decode(&self, body: &[u8]) -> serde_json::Result<ServerJsonRpcMessage> {
@@ -71,11 +143,14 @@ impl BoundedHttpClient {
         }
     }
 
-    fn preserve_catalog(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
+    fn prepare_sse(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
+        const MIN_RETRY_MS: u64 = ExponentialBackoff::DEFAULT_DURATION.as_millis() as u64;
         let catalog = self.catalog.clone();
         stream
             .map(move |event| {
                 event.map(|mut event| {
+                    // The SDK keeps the last server retry interval across reconnects.
+                    event.retry = event.retry.map(|retry| retry.max(MIN_RETRY_MS));
                     if matches!(event.event.as_deref(), None | Some("") | Some("message"))
                         && catalog.pending()
                         && let Some(data) = &mut event.data
@@ -122,19 +197,63 @@ impl StreamableHttpClient for BoundedHttpClient {
         headers: HashMap<HeaderName, HeaderValue>,
         max_event_size: usize,
     ) -> Result<BoxedSseResponse, HttpError> {
-        let auth_token = self.bearer(auth_token)?.map(|token| (*token).clone());
-        let stream = self
+        let max_event_size = max_event_size.min(MAX_BODY);
+        if self.token_source.is_none() {
+            let stream = self
+                .client
+                .get_stream_with_max_sse_event_size(
+                    uri,
+                    session_id,
+                    last_event_id,
+                    auth_token,
+                    headers,
+                    max_event_size,
+                )
+                .await?;
+            return Ok(self.prepare_sse(stream));
+        }
+        let mut request = self
             .client
-            .get_stream_with_max_sse_event_size(
-                uri,
-                session_id,
-                last_event_id,
-                auth_token,
+            .get(uri.as_ref())
+            .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
+        if let Some(session_id) = &session_id {
+            request = request.header(HEADER_SESSION_ID, session_id.as_ref());
+        }
+        if let Some(last_event_id) = last_event_id {
+            request = request.header(HEADER_LAST_EVENT_ID, last_event_id);
+        }
+        let (response, secret) = self
+            .send(custom_headers(
+                request,
                 headers,
-                max_event_size,
-            )
+                self.token_source.is_some(),
+            )?)
             .await?;
-        Ok(self.preserve_catalog(stream))
+        if response.status() == StatusCode::METHOD_NOT_ALLOWED {
+            return Err(HttpError::ServerDoesNotSupportSse);
+        }
+        if response.status() == StatusCode::NOT_FOUND && session_id.is_some() {
+            return Err(HttpError::SessionExpired);
+        }
+        // The helper already retried after refreshing. Keep a second 401 retryable
+        // so the SSE worker can reconnect with backoff.
+        if response.status() != StatusCode::UNAUTHORIZED {
+            check_auth_challenge(&response, &secret)?;
+        }
+        let response = response.error_for_status()?;
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+        if !content_type.as_deref().is_some_and(|ty| {
+            has_media_type(ty, EVENT_STREAM_MIME_TYPE) || has_media_type(ty, JSON_MIME_TYPE)
+        }) {
+            return Err(HttpError::UnexpectedContentType(
+                content_type.map(|value| redact(&value, &secret).into_owned()),
+            ));
+        }
+        let stream = bounded_sse(response, max_event_size);
+        Ok(self.prepare_sse(stream))
     }
 
     async fn delete_session(
@@ -144,10 +263,21 @@ impl StreamableHttpClient for BoundedHttpClient {
         auth_token: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), HttpError> {
-        let auth_token = self.bearer(auth_token)?.map(|token| (*token).clone());
-        self.client
-            .delete_session(uri, session_id, auth_token, headers)
-            .await
+        if self.token_source.is_none() {
+            return self
+                .client
+                .delete_session(uri, session_id, auth_token, headers)
+                .await;
+        }
+        let request = self
+            .client
+            .delete(uri.as_ref())
+            .header(HEADER_SESSION_ID, session_id.as_ref());
+        let (response, _) = self.send(custom_headers(request, headers, true)?).await?;
+        if response.status() != StatusCode::METHOD_NOT_ALLOWED {
+            response.error_for_status()?;
+        }
+        Ok(())
     }
 
     async fn post_message(
@@ -173,40 +303,46 @@ impl StreamableHttpClient for BoundedHttpClient {
         headers: HashMap<HeaderName, HeaderValue>,
         max_event_size: usize,
     ) -> Result<PostResponse, HttpError> {
+        let mut limits = StreamableHttpResponseLimits::default();
+        limits.max_sse_event_size = max_event_size;
+        limits.max_json_response_size = MAX_BODY;
+        limits.max_error_response_size = MAX_BODY;
+        self.post_message_with_response_limits(
+            uri, message, session_id, auth_token, headers, limits,
+        )
+        .await
+    }
+
+    async fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+        headers: HashMap<HeaderName, HeaderValue>,
+        limits: StreamableHttpResponseLimits,
+    ) -> Result<PostResponse, HttpError> {
         let mut request = self
             .client
             .post(uri.as_ref())
             .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
-        if let Some(token) = self.bearer(auth_token)? {
-            request = request.bearer_auth(&*token);
+        // A per-request token source supplies the header in `send`; a second one would duplicate it.
+        let mut secret: Secret = None;
+        if self.token_source.is_none()
+            && let Some(token) = auth_token
+        {
+            request = request.bearer_auth(&token);
+            secret = Some(Zeroizing::new(token));
         }
-        for (name, value) in headers {
-            if matches!(name.as_str(), "accept" | "mcp-session-id" | "last-event-id") {
-                return Err(HttpError::ReservedHeaderConflict(name.to_string()));
-            }
-            request = request.header(name, value);
-        }
+        request = custom_headers(request, headers, self.token_source.is_some())?;
         if let Some(session_id) = &session_id {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
         self.catalog.sent(&message);
-        let response = request.json(&message).send().await?;
+        let (response, sent) = self.send(request.json(&message)).await?;
+        let secret = sent.or(secret);
         let status = response.status();
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            && let Some(challenge) = response.headers().get(WWW_AUTHENTICATE)
-        {
-            let challenge = challenge.to_str().map_err(|_| {
-                HttpError::UnexpectedServerResponse("invalid www-authenticate header value".into())
-            })?;
-            return Err(if status == StatusCode::UNAUTHORIZED {
-                HttpError::AuthRequired(AuthRequiredError::new(challenge.to_owned()))
-            } else {
-                HttpError::InsufficientScope(InsufficientScopeError::new(
-                    challenge.to_owned(),
-                    required_scope(challenge),
-                ))
-            });
-        }
+        check_auth_challenge(&response, &secret)?;
 
         let expects_reply = matches!(message, ClientJsonRpcMessage::Request(_));
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT)
@@ -228,7 +364,9 @@ impl StreamableHttpClient for BoundedHttpClient {
             .map(str::to_owned);
         let is_json = content_type
             .as_deref()
-            .is_some_and(|ty| ty.starts_with(JSON_MIME_TYPE));
+            .is_some_and(|ty| has_media_type(ty, JSON_MIME_TYPE));
+        let json_limit = limits.max_json_response_size.min(MAX_BODY);
+        let error_limit = limits.max_error_response_size.min(MAX_BODY);
 
         if !status.is_success() {
             // Sessionless discovery can be rejected by a legacy server or by middleware.
@@ -248,17 +386,22 @@ impl StreamableHttpClient for BoundedHttpClient {
                     format!("HTTP {status}").into(),
                 ));
             }
-            let body = bounded_body(response, MAX_BODY).await.map_err(|error| {
-                HttpError::UnexpectedServerResponse(format!("HTTP {status}: {error}").into())
-            })?;
-            let parsed = self.decode(&body);
+            let body = bounded_body(response, if is_json { json_limit } else { error_limit })
+                .await
+                .map_err(|error| {
+                    HttpError::UnexpectedServerResponse(format!("HTTP {status}: {error}").into())
+                })?;
+            let parsed = self
+                .decode(&body)
+                .map(|message| scrub_error(message, &secret));
+            let diagnostic = || preview(&body, &secret);
             if let Some(id) = discovery_id {
                 let error = match parsed {
                     Ok(ServerJsonRpcMessage::Error(error)) => error.error,
                     _ => ErrorData::invalid_request(
                         format!(
                             "server/discover rejected with HTTP {status}: {}",
-                            preview(&body)
+                            diagnostic()
                         ),
                         None,
                     ),
@@ -272,31 +415,87 @@ impl StreamableHttpClient for BoundedHttpClient {
                 return Ok(PostResponse::Json(error, response_session));
             }
             return Err(HttpError::UnexpectedServerResponse(
-                format!("HTTP {status}: {}", preview(&body)).into(),
+                format!("HTTP {status}: {}", diagnostic()).into(),
             ));
         }
 
         if is_json {
-            let body = bounded_body(response, MAX_BODY).await?;
+            let body = bounded_body(response, json_limit).await?;
             return match self.decode(&body) {
-                Ok(message) => Ok(PostResponse::Json(message, response_session)),
+                Ok(message) => Ok(PostResponse::Json(
+                    scrub_error(message, &secret),
+                    response_session,
+                )),
                 Err(_) if !expects_reply => Ok(PostResponse::Accepted),
                 Err(error) => Err(HttpError::UnexpectedServerResponse(
-                    format!("invalid JSON-RPC response: {error}: {}", preview(&body)).into(),
+                    format!(
+                        "invalid JSON-RPC response: {error}: {}",
+                        preview(&body, &secret)
+                    )
+                    .into(),
                 )),
             };
         }
         if content_type
             .as_deref()
-            .is_some_and(|ty| ty.starts_with(EVENT_STREAM_MIME_TYPE))
+            .is_some_and(|ty| has_media_type(ty, EVENT_STREAM_MIME_TYPE))
         {
             return Ok(PostResponse::Sse(
-                self.preserve_catalog(bounded_sse(response, max_event_size)),
+                self.prepare_sse(bounded_sse(
+                    response,
+                    limits.max_sse_event_size.min(MAX_BODY),
+                )),
                 response_session,
             ));
         }
-        Err(HttpError::UnexpectedContentType(content_type))
+        Err(HttpError::UnexpectedContentType(
+            content_type.map(|value| redact(&value, &secret).into_owned()),
+        ))
     }
+}
+
+/// `owns_authorization`: a per-request token source sets `Authorization`, so a caller-supplied
+/// one would make a second header.
+fn custom_headers(
+    mut request: RequestBuilder,
+    headers: HashMap<HeaderName, HeaderValue>,
+    owns_authorization: bool,
+) -> Result<RequestBuilder, HttpError> {
+    for (name, value) in headers {
+        if matches!(name.as_str(), "accept" | "mcp-session-id" | "last-event-id")
+            || (owns_authorization && name == AUTHORIZATION)
+        {
+            return Err(HttpError::ReservedHeaderConflict(name.to_string()));
+        }
+        request = request.header(name, value);
+    }
+    Ok(request)
+}
+
+fn check_auth_challenge(response: &Response, secret: &Secret) -> Result<(), HttpError> {
+    let status = response.status();
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        && let Some(challenge) = response.headers().get(WWW_AUTHENTICATE)
+    {
+        let challenge = challenge.to_str().map_err(|_| {
+            HttpError::UnexpectedServerResponse("invalid www-authenticate header value".into())
+        })?;
+        let challenge = redact(challenge, secret);
+        return Err(if status == StatusCode::UNAUTHORIZED {
+            HttpError::AuthRequired(AuthRequiredError::new(challenge.into_owned()))
+        } else {
+            HttpError::InsufficientScope(InsufficientScopeError::new(
+                challenge.to_string(),
+                required_scope(&challenge),
+            ))
+        });
+    }
+    Ok(())
+}
+
+fn has_media_type(header: &str, expected: &str) -> bool {
+    let essence = header.split_once(';').map_or(header, |(value, _)| value);
+    essence.trim().eq_ignore_ascii_case(expected)
 }
 
 fn required_scope(challenge: &str) -> Option<String> {
@@ -311,11 +510,18 @@ fn required_scope(challenge: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-fn preview(body: &[u8]) -> std::borrow::Cow<'_, str> {
+fn preview<'a>(body: &'a [u8], secret: &Secret) -> Cow<'a, str> {
     if body.is_empty() {
         return "<empty>".into();
     }
-    String::from_utf8_lossy(&body[..body.len().min(256)])
+    // Redact before cutting, so a token that straddles the cut is not shown in part.
+    let text = String::from_utf8_lossy(body);
+    let text = redact(&text, secret);
+    let mut end = text.len().min(256);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(text[..end].to_owned())
 }
 
 async fn bounded_body(mut response: Response, limit: usize) -> Result<Vec<u8>, HttpError> {
@@ -411,11 +617,184 @@ fn bounded_sse(response: Response, limit: usize) -> BoxedSseResponse {
 mod tests {
     use std::time::Duration;
 
-    use rmcp::model::{PingRequest, RequestId};
+    use crate::credential::TokenCommand;
+    #[cfg(unix)]
+    use crate::token::TokenFile;
+
+    use rmcp::model::{
+        CustomRequest, DiscoverRequest, PingRequest, RequestId, ServerNotification, ServerResult,
+    };
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use rmcp::transport::{StreamableHttpClientTransport, Transport};
+    use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     use super::*;
+
+    async fn serve_response(listener: &TcpListener, response: &str) -> String {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut headers = String::new();
+        loop {
+            let len = socket.read_line(&mut headers).await.unwrap();
+            assert_ne!(len, 0);
+            if &headers[headers.len() - len..] == "\r\n" {
+                break;
+            }
+        }
+        socket.write_all(response.as_bytes()).await.unwrap();
+        headers
+    }
+
+    fn sse_response(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn credential_helper_recovers_sse_after_two_reconnect_rejections() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "initial").unwrap();
+        let helper = crate::helper_process::python_helper(
+            dir.path(),
+            "from pathlib import Path\nprint(Path(__file__).with_name('token').read_text())\n",
+        );
+        let client = BoundedHttpClient::new(Some(TokenSource::Command(TokenCommand::new(
+            helper,
+            Arc::default(),
+        ))))
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ));
+        let mut transport = StreamableHttpClientTransport::with_client(client, config);
+        let serve = async {
+            let initialize = concat!(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},"#,
+                r#""serverInfo":{"name":"fixture","version":"1"}}}"#,
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: fixture\r\nContent-Length: {}\r\n\r\n{initialize}",
+                initialize.len()
+            );
+            let accepted = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
+            serve_response(&listener, &response).await;
+            serve_response(&listener, accepted).await;
+            serve_response(&listener, &sse_response("id: first\n\n")).await;
+            std::fs::write(&token, "rotated").unwrap();
+
+            let rejected = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\"\r\nContent-Length: 0\r\n\r\n";
+            let recovered = sse_response(concat!(
+                r#"data: {"jsonrpc":"2.0","method":"notifications/resources/list_changed"}"#,
+                "\n\n",
+            ));
+            for (response, token) in [
+                (rejected, "initial"),
+                (rejected, "rotated"),
+                (&recovered, "rotated"),
+            ] {
+                let headers = serve_response(&listener, response).await;
+                assert!(headers.starts_with("GET "));
+                assert!(headers.contains("last-event-id: first\r\n"));
+                assert!(headers.contains(&format!("authorization: Bearer {token}\r\n")));
+            }
+            let delete = serve_response(&listener, accepted).await;
+            assert!(delete.starts_with("DELETE "), "{delete}");
+            assert_eq!(delete.matches("authorization:").count(), 1, "{delete}");
+            assert!(
+                delete.contains("authorization: Bearer rotated\r\n"),
+                "{delete}"
+            );
+        };
+        let receive = async {
+            let initialize = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                           "clientInfo": {"name": "fixture", "version": "1"}},
+            });
+            transport
+                .send(serde_json::from_value(initialize).unwrap())
+                .await
+                .unwrap();
+            assert!(matches!(
+                transport.receive().await,
+                Some(ServerJsonRpcMessage::Response(_))
+            ));
+            let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+            transport
+                .send(serde_json::from_value(initialized).unwrap())
+                .await
+                .unwrap();
+            assert!(
+                matches!(transport.receive().await, Some(ServerJsonRpcMessage::Notification(message))
+                if matches!(message.notification, ServerNotification::ResourceListChangedNotification(_)))
+            );
+            transport.close().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(serve, receive)
+        })
+        .await
+        .expect("the shared SSE stream should deliver a notification after reconnecting");
+    }
+
+    #[tokio::test]
+    async fn limits_server_retry_on_post_and_both_get_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = crate::helper_process::python_helper(dir.path(), "print('fixture-token')\n");
+        let helper_client = BoundedHttpClient::new(Some(TokenSource::Command(TokenCommand::new(
+            helper,
+            Arc::default(),
+        ))))
+        .unwrap();
+        let static_client = BoundedHttpClient::new(None).unwrap();
+        let response = sse_response("retry: 0\n\nretry: 250\n\nretry: 1250\n\ndata: example\n\n");
+
+        for (client, post) in [
+            (&static_client, false),
+            (&helper_client, false),
+            (&static_client, true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let uri: Arc<str> = format!("http://{}", listener.local_addr().unwrap()).into();
+            let request = async {
+                if post {
+                    let message = ClientJsonRpcMessage::request(
+                        ClientRequest::PingRequest(PingRequest::default()),
+                        RequestId::Number(1),
+                    );
+                    let PostResponse::Sse(events, _) = client
+                        .post_message(uri, message, None, None, HashMap::new())
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected a POST SSE response");
+                    };
+                    events
+                } else {
+                    client
+                        .get_stream(uri, None, None, None, HashMap::new())
+                        .await
+                        .unwrap()
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let (_, mut events) = tokio::join!(serve_response(&listener, &response), request);
+                for retry in [Some(1000), Some(1000), Some(1250), None] {
+                    assert_eq!(events.next().await.unwrap().unwrap().retry, retry);
+                }
+                assert!(events.next().await.is_none());
+            })
+            .await
+            .unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn rejects_advertised_and_streamed_oversize_before_eof() {
@@ -483,6 +862,158 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn post_matches_media_type_essence_case_insensitively() {
+        let client = BoundedHttpClient::new(None).unwrap();
+        let json = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        let sse = format!("data: {json}\n\n");
+        for (content_type, body, expected) in [
+            (
+                "Application/JSON; charset=utf-8",
+                json,
+                Some(JSON_MIME_TYPE),
+            ),
+            (
+                "Text/Event-Stream; charset=utf-8",
+                sse.as_str(),
+                Some(EVENT_STREAM_MIME_TYPE),
+            ),
+            ("application/json-extra", json, None),
+            ("text/event-stream-extra", sse.as_str(), None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap()).into();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let message = ClientJsonRpcMessage::request(
+                ClientRequest::PingRequest(PingRequest::default()),
+                RequestId::Number(1),
+            );
+            let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    serve_response(&listener, &reply),
+                    client.post_message(url, message, None, None, HashMap::new())
+                )
+            })
+            .await
+            .unwrap();
+            match (expected, result) {
+                (Some(JSON_MIME_TYPE), Ok(PostResponse::Json(..))) => {}
+                (Some(EVENT_STREAM_MIME_TYPE), Ok(PostResponse::Sse(mut events, _))) => {
+                    let event = events.next().await.unwrap().unwrap();
+                    assert_eq!(event.data.as_deref(), Some(json));
+                }
+                (None, Err(HttpError::UnexpectedContentType(actual))) => {
+                    assert_eq!(actual.as_deref(), Some(content_type));
+                }
+                (_, result) => panic!("unexpected response for {content_type}: {result:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_post_applies_all_limits_and_preserves_catalog_results() {
+        let client = BoundedHttpClient::new(None).unwrap();
+        let catalog = json!({"skills": [], "nextCursor": "next", "extra": true});
+        let json = json!({"jsonrpc": "2.0", "id": 1, "result": catalog}).to_string();
+        let sse = format!("data: {json}\n\n");
+        let ok = StatusCode::OK;
+        let bad = StatusCode::BAD_REQUEST;
+        for (status, media, body, limit, error) in [
+            (ok, JSON_MIME_TYPE, json.as_str(), json.len(), None),
+            (ok, JSON_MIME_TYPE, json.as_str(), 8, Some("body exceeds 8")),
+            (
+                bad,
+                JSON_MIME_TYPE,
+                json.as_str(),
+                8,
+                Some("body exceeds 8"),
+            ),
+            (
+                bad,
+                "text/plain",
+                "legacy discovery rejection",
+                4,
+                Some("body exceeds 4"),
+            ),
+            (ok, EVENT_STREAM_MIME_TYPE, sse.as_str(), sse.len(), None),
+            (
+                ok,
+                EVENT_STREAM_MIME_TYPE,
+                sse.as_str(),
+                16,
+                Some("event exceeds 16"),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap()).into();
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let request = if status == bad {
+                ClientRequest::DiscoverRequest(DiscoverRequest::default())
+            } else {
+                ClientRequest::CustomRequest(CustomRequest::new(
+                    crate::catalog_result::LIST_SKILLS,
+                    None,
+                ))
+            };
+            let message = ClientJsonRpcMessage::request(request, RequestId::Number(1));
+            let mut limits = StreamableHttpResponseLimits::default();
+            limits.max_json_response_size = if media == JSON_MIME_TYPE { limit } else { 1 };
+            limits.max_error_response_size = 4;
+            limits.max_sse_event_size = if media == EVENT_STREAM_MIME_TYPE {
+                limit
+            } else {
+                1
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (_, response) = tokio::join!(
+                    serve_response(&listener, &reply),
+                    client.post_message_with_response_limits(
+                        url,
+                        message,
+                        None,
+                        None,
+                        HashMap::new(),
+                        limits
+                    ),
+                );
+                let message = match response {
+                    Ok(PostResponse::Json(message, _)) => message,
+                    Ok(PostResponse::Sse(mut events, _)) => match events.next().await.unwrap() {
+                        Ok(event) => serde_json::from_str(&event.data.unwrap()).unwrap(),
+                        Err(actual) => {
+                            assert!(actual.to_string().contains(error.unwrap()), "{actual}");
+                            return;
+                        }
+                    },
+                    Err(actual) => {
+                        assert!(actual.to_string().contains(error.unwrap()), "{actual}");
+                        return;
+                    }
+                    Ok(other) => panic!("unexpected response: {other:?}"),
+                };
+                assert!(error.is_none(), "expected {error:?}");
+                let ServerJsonRpcMessage::Response(response) = message else {
+                    panic!("expected a JSON-RPC response")
+                };
+                let ServerResult::CustomResult(result) = response.result else {
+                    panic!("expected a raw catalog result")
+                };
+                assert_eq!(
+                    result.0.get(crate::catalog_result::RAW_CATALOG),
+                    Some(&catalog)
+                );
+            })
+            .await
+            .unwrap();
+        }
+    }
+
     #[test]
     fn sse_limit_spans_chunks_and_resets_at_blank_lines() {
         let mut bytes = EventBytes::default();
@@ -491,6 +1022,7 @@ mod tests {
         assert!(bytes.observe(b"x", 8).is_err());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn bearer_token_file_is_read_per_request_so_rotation_needs_no_remount() {
         use std::os::unix::fs::PermissionsExt;
@@ -522,6 +1054,7 @@ mod tests {
                         length = value.trim().parse().unwrap();
                     }
                     if lower.starts_with("authorization:") {
+                        assert!(auth.is_none(), "duplicate Authorization header");
                         auth = Some(line.split_once(':').unwrap().1.trim().to_owned());
                     }
                 }
@@ -537,7 +1070,8 @@ mod tests {
             }
             seen
         };
-        let client = BoundedHttpClient::new(Some(Arc::new(TokenFile::new(&path)))).unwrap();
+        let client =
+            BoundedHttpClient::new(Some(TokenSource::File(TokenFile::new(&path)))).unwrap();
         let send = async {
             let ping = || {
                 ClientJsonRpcMessage::request(
@@ -575,6 +1109,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn unreadable_token_file_fails_the_request_without_leaking() {
         use std::os::unix::fs::PermissionsExt;
@@ -584,7 +1119,8 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         // Nothing listens on this port: only the token check can produce the error below.
         let url: Arc<str> = "http://127.0.0.1:1".into();
-        let client = BoundedHttpClient::new(Some(Arc::new(TokenFile::new(&path)))).unwrap();
+        let client =
+            BoundedHttpClient::new(Some(TokenSource::File(TokenFile::new(&path)))).unwrap();
         let message = ClientJsonRpcMessage::request(
             ClientRequest::PingRequest(PingRequest::default()),
             RequestId::Number(1),
@@ -596,5 +1132,246 @@ mod tests {
             .to_string();
         assert!(error.contains("group- or world-accessible"), "{error}");
         assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[cfg(unix)]
+    fn token_file_client(dir: &std::path::Path, token: &str) -> BoundedHttpClient {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("token");
+        std::fs::write(&path, token).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        BoundedHttpClient::new(Some(TokenSource::File(TokenFile::new(&path)))).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn token_file_reaches_the_sse_get_and_the_session_delete_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = token_file_client(dir.path(), "file-token\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
+        let serve = async {
+            let get = serve_response(&listener, &sse_response("data: x\n\n")).await;
+            let delete =
+                serve_response(&listener, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+            (get, delete)
+        };
+        let send = async {
+            // The SDK-supplied token must not become a second header on either path.
+            let _stream = client
+                .get_stream(
+                    url.clone(),
+                    Some("s".into()),
+                    None,
+                    Some("sdk-token".into()),
+                    HashMap::new(),
+                )
+                .await
+                .unwrap();
+            client
+                .delete_session(
+                    url.clone(),
+                    "s".into(),
+                    Some("sdk-token".into()),
+                    HashMap::new(),
+                )
+                .await
+                .unwrap();
+        };
+        let ((get, delete), ()) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, send) })
+                .await
+                .unwrap();
+        for (request, method) in [(get, "GET "), (delete, "DELETE ")] {
+            assert!(request.starts_with(method), "{request}");
+            assert_eq!(request.matches("authorization:").count(), 1, "{request}");
+            assert!(
+                request.contains("authorization: Bearer file-token\r\n"),
+                "{request}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_source_owns_the_authorization_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = token_file_client(dir.path(), "file-token");
+        // Nothing listens: the conflict must be found before any request is sent.
+        let url: Arc<str> = "http://127.0.0.1:1/mcp".into();
+        let headers = HashMap::from([(AUTHORIZATION, HeaderValue::from_static("Bearer other"))]);
+        let error = client
+            .post_message(
+                url.clone(),
+                ClientJsonRpcMessage::request(
+                    ClientRequest::PingRequest(PingRequest::default()),
+                    RequestId::Number(1),
+                ),
+                None,
+                None,
+                headers.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HttpError::ReservedHeaderConflict(_)),
+            "{error}"
+        );
+        let error = client
+            .delete_session(url, "s".into(), None, headers)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HttpError::ReservedHeaderConflict(_)),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reflected_token_is_redacted_from_response_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = token_file_client(dir.path(), "reflect-secret-1234\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
+        // Each reply echoes the Authorization header it received.
+        let serve = async {
+            for index in 0..4 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let (mut auth, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if lower.starts_with("authorization:") {
+                        auth = line.split_once(':').unwrap().1.trim().to_owned();
+                    }
+                }
+                let mut body = vec![0; length];
+                tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body)
+                    .await
+                    .unwrap();
+                let reply = match index {
+                    0 => {
+                        let body = format!(r#"{{"detail":"rejected header {auth}"}}"#);
+                        format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    1 => format!(
+                        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"{auth}\"\r\nContent-Length: 0\r\n\r\n"
+                    ),
+                    3 => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; x={auth}\r\nContent-Length: 0\r\n\r\n"
+                    ),
+                    _ => {
+                        let body = format!(
+                            r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":-32000,"message":"bad {auth}","data":{{"seen":"{auth}"}}}}}}"#
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        };
+        let send = async {
+            let ping = || {
+                ClientJsonRpcMessage::request(
+                    ClientRequest::PingRequest(PingRequest::default()),
+                    RequestId::Number(1),
+                )
+            };
+            let mut outcomes = Vec::new();
+            for _ in 0..4 {
+                let outcome = client
+                    .post_message(url.clone(), ping(), None, None, HashMap::new())
+                    .await;
+                outcomes.push(match outcome {
+                    Ok(PostResponse::Json(message, _)) => serde_json::to_string(&message).unwrap(),
+                    Ok(_) => panic!("unexpected response"),
+                    Err(error) => format!("{error} | {error:?}"),
+                });
+            }
+            outcomes
+        };
+        let ((), outcomes) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, send) })
+                .await
+                .unwrap();
+        for outcome in &outcomes {
+            assert!(!outcome.contains("reflect-secret-1234"), "{outcome}");
+            assert!(outcome.contains("[redacted]"), "{outcome}");
+        }
+    }
+
+    #[test]
+    fn preview_redacts_before_cutting() {
+        let secret: Secret = Some(Zeroizing::new("cut-secret-9876".to_owned()));
+        // The token starts 4 bytes before the 256-byte cut: cutting first would show its prefix.
+        let body = format!("{}{}tail", "x".repeat(252), "cut-secret-9876");
+        let shown = preview(body.as_bytes(), &secret);
+        assert!(!shown.contains("cut-"), "{shown}");
+        assert!(shown.ends_with("[red"), "{shown}");
+    }
+
+    #[test]
+    fn scrub_error_redacts_text_and_keeps_the_envelope() {
+        // A numeric token that also equals the id and the code.
+        let secret: Secret = Some(Zeroizing::new("4242".to_owned()));
+        let message: ServerJsonRpcMessage = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":4242,"error":{"code":4242,"message":"bad 4242","data":{"seen":["x 4242"],"count":4242}}}"#,
+        )
+        .unwrap();
+        let ServerJsonRpcMessage::Error(error) = scrub_error(message, &secret) else {
+            panic!("an error stays an error");
+        };
+        assert_eq!(error.id, Some(RequestId::Number(4242)));
+        assert_eq!(error.error.code.0, 4242);
+        assert_eq!(error.error.message, "bad [redacted]");
+        assert_eq!(
+            error.error.data,
+            Some(json!({"seen": ["x [redacted]"], "count": 4242}))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_successful_sse_result_containing_the_token_arrives_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = token_file_client(dir.path(), "4242\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
+        let event = r#"{"jsonrpc":"2.0","id":4242,"result":{"content":[{"type":"text","text":"order 4242 shipped"}]}}"#;
+        let reply = sse_response(&format!("data: {event}\n\n"));
+        let serve = serve_response(&listener, &reply);
+        let send = async {
+            let ping = ClientJsonRpcMessage::request(
+                ClientRequest::PingRequest(PingRequest::default()),
+                RequestId::Number(4242),
+            );
+            let Ok(PostResponse::Sse(mut stream, _)) = client
+                .post_message(url.clone(), ping, None, None, HashMap::new())
+                .await
+            else {
+                panic!("expected an SSE response");
+            };
+            stream.next().await.unwrap().unwrap().data.unwrap()
+        };
+        let (_, data) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, send) })
+                .await
+                .unwrap();
+        assert_eq!(data, event);
     }
 }

@@ -1,14 +1,27 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) mod process_group;
+#[cfg(any(windows, test))]
+pub(crate) mod windows;
+#[cfg(any(windows, target_os = "macos", test))]
+mod write_order;
+
 use std::io;
 use std::process::Stdio;
 use std::time::Duration;
 
 use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
+#[cfg(any(windows, target_os = "macos"))]
+use rmcp::model::{ClientNotification, GetExtensions};
 use rmcp::service::{RoleClient, ServiceRole};
 use rmcp::transport::{Transport, async_rw::AsyncRwTransport};
 use serde_json::Value;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::catalog_result::CatalogRequests;
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use write_order::{RequestWrite, SkippedWrite};
 
 /// Use the SDK's bounded newline transport with a raw result type so request
 /// correlation can select the decoder before the SDK interprets the response.
@@ -29,23 +42,40 @@ impl ServiceRole for RawClient {
 }
 
 pub(crate) struct StdioTransport {
+    #[cfg(target_os = "macos")]
+    group: process_group::ProcessGroup,
     child: Child,
     transport: AsyncRwTransport<RawClient, ChildStdout, ChildStdin>,
     catalog: CatalogRequests,
+    #[cfg(windows)]
+    job: windows::job::Job,
+    #[cfg(any(windows, target_os = "macos"))]
+    write_order: write_order::WriteOrder,
 }
 
 impl StdioTransport {
     pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        #[cfg(windows)]
+        let (mut child, job) = windows::job::Job::spawn(&mut command)?;
+        #[cfg(target_os = "macos")]
+        command.process_group(0).kill_on_drop(true);
+        #[cfg(not(windows))]
+        let mut child = command.spawn()?;
+        #[cfg(target_os = "macos")]
+        let group = process_group::ProcessGroup::new(child.id().expect("new child has a PID"));
         let stdout = child.stdout.take().expect("piped child stdout");
         let stdin = child.stdin.take().expect("piped child stdin");
         Ok(Self {
             child,
             transport: AsyncRwTransport::new(stdout, stdin),
             catalog: CatalogRequests::default(),
+            #[cfg(windows)]
+            job,
+            #[cfg(target_os = "macos")]
+            group,
+            #[cfg(any(windows, target_os = "macos"))]
+            write_order: write_order::WriteOrder::new(),
         })
     }
 }
@@ -58,6 +88,26 @@ impl Transport<RoleClient> for StdioTransport {
         message: ClientJsonRpcMessage,
     ) -> impl Future<Output = io::Result<()>> + Send + 'static {
         self.catalog.sent(&message);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            if matches!(&message, ClientJsonRpcMessage::Notification(not)
+                if matches!(&not.notification, ClientNotification::CancelledNotification(cancel)
+                    if cancel.extensions.get::<SkippedWrite>().is_some()))
+            {
+                return futures::future::Either::Left(std::future::ready(Ok(())));
+            }
+            let request = match &message {
+                ClientJsonRpcMessage::Request(request) => {
+                    request.request.extensions().get::<RequestWrite>().cloned()
+                }
+                _ => None,
+            };
+            futures::future::Either::Right(
+                self.write_order
+                    .queue(request, self.transport.send(message)),
+            )
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
         self.transport.send(message)
     }
 
@@ -66,18 +116,56 @@ impl Transport<RoleClient> for StdioTransport {
             match self.catalog.decode(message) {
                 Ok(message) => return Some(message),
                 Err(error) => {
-                    eprintln!("mcpfs: decoding stdio response: {error}");
+                    crate::report(format_args!("decoding stdio response: {error}"));
                 }
             }
         }
         None
     }
 
+    #[cfg(not(target_os = "macos"))]
     async fn close(&mut self) -> io::Result<()> {
-        self.transport.close().await?;
-        match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
+        #[cfg(windows)]
+        self.write_order.close();
+        let graceful = async {
+            self.transport.close().await?;
+            self.child.wait().await
+        };
+        match tokio::time::timeout(Duration::from_secs(3), graceful).await {
             Ok(status) => status.map(|_| ()),
-            Err(_) => self.child.kill().await,
+            Err(_) => {
+                #[cfg(windows)]
+                {
+                    self.job.terminate()?;
+                    self.child.wait().await.map(|_| ())
+                }
+                #[cfg(not(windows))]
+                self.child.kill().await
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn close(&mut self) -> io::Result<()> {
+        self.write_order.close();
+        let graceful = async {
+            self.transport.close().await?;
+            self.group.wait_for_exit().await
+        };
+        let outcome = tokio::time::timeout(Duration::from_secs(3), graceful).await;
+        self.group.terminate();
+        let kill = if matches!(outcome, Ok(Ok(()))) {
+            Ok(())
+        } else {
+            self.child.start_kill()
+        };
+        let status = tokio::time::timeout(Duration::from_secs(1), self.child.wait())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "reaping stdio server timed out"))?
+            .map(|_| ());
+        match outcome {
+            Ok(result) => result.and(kill).and(status),
+            Err(_) => kill.and(status),
         }
     }
 }

@@ -1,3 +1,6 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
+mod windows_names;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
@@ -8,6 +11,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::catalog_budget::CatalogBudget;
+use crate::{NamingPolicy, ToolForm};
 
 pub(crate) const ROOT: u64 = 1;
 pub(crate) const MIME: &str = "user.mcp.mime_type";
@@ -27,7 +31,35 @@ pub(crate) struct Resource {
 #[derive(Clone, Debug)]
 pub(crate) struct Tool {
     pub(crate) name: String,
-    pub(crate) script: Arc<[u8]>,
+    pub(crate) executable: Executable,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Executable {
+    pub(crate) image: Arc<[u8]>,
+    pub(crate) descriptor: Option<Arc<[u8]>>,
+}
+
+impl Executable {
+    fn script(bytes: Vec<u8>) -> Self {
+        Self {
+            image: bytes.into(),
+            descriptor: None,
+        }
+    }
+
+    fn image(image: &Arc<[u8]>, descriptor: Vec<u8>) -> Self {
+        Self {
+            image: Arc::clone(image),
+            descriptor: Some(descriptor.into()),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.descriptor
+            .as_ref()
+            .map_or_else(|| self.image.len(), |bytes| bytes.len())
+    }
 }
 
 /// One advertised file or directory, with its original MCP identity.
@@ -37,7 +69,7 @@ pub(crate) enum Kind {
     Directory,
     Resource(Resource),
     Tool(Tool),
-    Search(Arc<[u8]>),
+    Search(Executable),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -83,8 +115,8 @@ impl Entry {
             Kind::Resource(resource) => {
                 resource.uri.capacity() + resource.digest.as_ref().map_or(0, String::capacity)
             }
-            Kind::Tool(tool) => tool.name.capacity() + tool.script.len(),
-            Kind::Search(bytes) => bytes.len(),
+            Kind::Tool(tool) => tool.name.capacity() + tool.executable.bytes(),
+            Kind::Search(executable) => executable.bytes(),
         };
         identity
             + self
@@ -177,9 +209,50 @@ pub(crate) struct Paths {
     pub(crate) bytes: CatalogBudget,
     remaining: Arc<Mutex<usize>>,
     projections: usize,
+    naming: NamingPolicy,
+    windows_prefix: usize,
+    windows_skill_roots: BTreeMap<usize, String>,
 }
 
 impl Paths {
+    pub(crate) fn for_mount_options<'a>(
+        servers: usize,
+        names: impl Iterator<Item = &'a str> + Clone,
+        naming: NamingPolicy,
+        tools: &ToolForm,
+    ) -> Result<Vec<Self>> {
+        ensure!(
+            matches!(
+                (naming, tools),
+                (NamingPolicy::Posix, ToolForm::Bash { .. })
+                    | (NamingPolicy::Windows, ToolForm::Executable(_))
+            ),
+            "tool form must match the naming policy"
+        );
+        let named = names.clone().next().is_some();
+        let scoped_search = if naming == NamingPolicy::Windows && named {
+            servers
+        } else {
+            0
+        };
+        let node_limit = MAX_PROJECTED_NODES
+            .checked_sub(scoped_search)
+            .context("catalog exceeds projected node limit")?;
+        let mut paths = Self::with_limit(servers, named, node_limit)?;
+        if let ToolForm::Executable(image) = tools {
+            paths[0].bytes.charge(image.len())?;
+            let published = windows_names::servers(names)?;
+            for (index, path) in paths.iter_mut().enumerate() {
+                path.naming = naming;
+                if let Some((_, directory)) = published.get(index) {
+                    path.windows_prefix = windows_names::units(directory) + 1;
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_mount(servers: usize, named: bool) -> Result<Vec<Self>> {
         Self::with_limit(servers, named, MAX_PROJECTED_NODES)
     }
@@ -199,8 +272,15 @@ impl Paths {
                 bytes: bytes.clone(),
                 remaining: remaining.clone(),
                 projections: if named { 2 } else { 1 },
+                naming: NamingPolicy::Posix,
+                windows_prefix: 0,
+                windows_skill_roots: BTreeMap::new(),
             })
             .collect())
+    }
+
+    pub(crate) fn naming(&self) -> NamingPolicy {
+        self.naming
     }
 
     pub(crate) fn json_bytes(&self, value: &Value) -> Result<Vec<u8>> {
@@ -208,26 +288,47 @@ impl Paths {
             .write_bytes(|out| Ok(serde_json::to_writer(out, value)?))
     }
 
-    /// Build an executable inode and expose the tool's wire schemas verbatim as JSON.
-    pub(crate) fn tool_entry(&self, name: &str, desc: &Value, executable: &Path) -> Result<Entry> {
-        // Help and option rendering have per-tool bounds. The helper path is
-        // the one caller-supplied part without such a limit.
-        let available = self
-            .bytes
-            .remaining()
-            .saturating_sub(include_bytes!("tool.sh").len());
-        crate::tool::quoted_len(executable.as_os_str().as_encoded_bytes(), available)
-            .context("catalog exceeds mount byte limit")?;
-        let mut attrs = BTreeMap::from([
-            (NAME, name.as_bytes().to_vec()),
-            (MIME, b"text/x-shellscript".to_vec()),
-            (
+    fn tool_entry(
+        &self,
+        name: &str,
+        desc: &Value,
+        tools: &ToolForm,
+        command: &str,
+    ) -> Result<Entry> {
+        let (executable, mime): (_, &[u8]) = match tools {
+            ToolForm::Bash {
+                helper,
+                interpreter,
+            } => {
+                let available = self
+                    .bytes
+                    .remaining()
+                    .saturating_sub(include_bytes!("tool.sh").len())
+                    .saturating_sub(crate::tool::script_shebang_len(interpreter));
+                crate::tool::quoted_len(helper.as_os_str().as_encoded_bytes(), available)
+                    .context("catalog exceeds mount byte limit")?;
+                (
+                    Executable::script(crate::tool::script(helper, interpreter, name, desc)),
+                    b"text/x-shellscript",
+                )
+            }
+            ToolForm::Executable(image) => {
+                let descriptor = crate::tool::descriptor(name, command, desc)?;
+                (
+                    Executable::image(image, descriptor),
+                    b"application/vnd.microsoft.portable-executable",
+                )
+            }
+        };
+        let mut attrs = BTreeMap::from([(NAME, name.as_bytes().to_vec()), (MIME, mime.to_vec())]);
+        if self.naming == NamingPolicy::Posix {
+            attrs.insert(
                 "user.mcp.input_schema",
                 self.json_bytes(&desc["inputSchema"])?,
-            ),
-        ]);
-        if let Some(schema) = desc.get("outputSchema") {
-            attrs.insert("user.mcp.output_schema", self.json_bytes(schema)?);
+            );
+            if let Some(schema) = desc.get("outputSchema") {
+                attrs.insert("user.mcp.output_schema", self.json_bytes(schema)?);
+            }
         }
         if let Some(text) = desc["description"].as_str() {
             attrs.insert(DESCRIPTION, text.as_bytes().to_vec());
@@ -235,11 +336,88 @@ impl Paths {
         Ok(Entry {
             kind: Kind::Tool(Tool {
                 name: name.into(),
-                script: crate::tool::script(executable, name, desc).into(),
+                executable,
             }),
             attrs,
-            size: 0,
+            ..Entry::default()
         })
+    }
+
+    /// Build an executable inode and retain Linux's wire schemas as extended attributes.
+    pub(crate) fn add_tool(&mut self, name: &str, desc: &Value, tools: &ToolForm) -> Result<()> {
+        let command = match self.naming {
+            NamingPolicy::Posix => component(name),
+            NamingPolicy::Windows => windows_names::tool(
+                name,
+                windows_names::MAX_PATH - self.windows_prefix - "tools/".len(),
+            ),
+        };
+        let entry = self.tool_entry(name, desc, tools, &command)?;
+        self.insert(vec!["tools".into(), command], entry)
+    }
+
+    pub(crate) fn resource_path(&self, uri: &str) -> Vec<String> {
+        match self.naming {
+            NamingPolicy::Posix => {
+                let mut path = vec!["resources".into()];
+                path.extend(uri_path(uri));
+                path
+            }
+            NamingPolicy::Windows => {
+                // Reserve room for a prefix file moved into its own ~value child.
+                windows_names::resource_path(
+                    uri,
+                    windows_names::MAX_PATH - self.windows_prefix - "/~value".len(),
+                )
+            }
+        }
+    }
+
+    fn project_windows_skills(&mut self) -> Result<Vec<usize>> {
+        if self.naming != NamingPolicy::Windows {
+            return Ok(Vec::new());
+        }
+        let limit = windows_names::MAX_PATH - self.windows_prefix;
+        let entries = std::mem::take(&mut self.entries);
+        let roots = std::mem::take(&mut self.windows_skill_roots);
+        let mut skills = BTreeMap::<_, Vec<_>>::new();
+        for (id, resource) in entries.iter().enumerate() {
+            let Some(uri) = resource
+                .attrs
+                .get(URI)
+                .and_then(|uri| std::str::from_utf8(uri).ok())
+            else {
+                continue;
+            };
+            let root = roots
+                .get(&id)
+                .map(String::as_str)
+                .or_else(|| windows_names::legacy_skill_root(uri));
+            let Some(root) = root else { continue };
+            let relative = windows_names::skill_relative(uri, root, limit)?;
+            self.bytes.charge(
+                size_of::<(usize, Vec<String>)>()
+                    + relative.capacity() * size_of::<String>()
+                    + relative.iter().map(String::capacity).sum::<usize>(),
+            )?;
+            skills.entry(root).or_default().push((relative, id));
+        }
+        let mut ids = Vec::new();
+        for (root, mut members) in skills {
+            members.sort_unstable();
+            let tail = windows_names::skill_tail(&members, 0, &|id| {
+                !matches!(entries[id].kind, Kind::Directory)
+            })?;
+            let prefix = windows_names::skill_root(root, limit.saturating_sub(tail));
+            for (relative, id) in members {
+                let mut alias = prefix.clone();
+                alias.extend(relative);
+                ensure!(self.path_id(alias, id)? == id, "conflicting skill path");
+                ids.push(id);
+            }
+        }
+        self.entries = entries;
+        Ok(ids)
     }
 
     pub(crate) fn get(&self, path: &[String]) -> Option<&Entry> {
@@ -259,6 +437,18 @@ impl Paths {
         if id == self.entries.len() {
             self.entries.push(entry);
         } else {
+            if self.naming == NamingPolicy::Windows {
+                let previous = &self.entries[id];
+                let key = if matches!(entry.kind, Kind::Tool(_)) {
+                    NAME
+                } else {
+                    URI
+                };
+                ensure!(
+                    previous.attrs.get(key) == entry.attrs.get(key),
+                    "conflicting Windows catalog paths"
+                );
+            }
             self.entries[id] = entry;
         }
         Ok(id)
@@ -287,31 +477,57 @@ impl Paths {
 
 /// Add a resource to its ordinary namespace and mirror skill:// files under skills/.
 pub(crate) fn add_resource(paths: &mut Paths, uri: &str, entry: Entry) -> Result<()> {
-    insert_resource(paths, uri, entry, uri.starts_with("skill://"))
+    insert_resource(
+        paths,
+        uri,
+        entry,
+        paths.naming == NamingPolicy::Posix && uri.starts_with("skill://"),
+        None,
+    )
 }
 
 /// Project extension-declared skills using native URI schemes without colliding with skill:// names.
-pub(crate) fn add_skill_file(paths: &mut Paths, uri: &str, entry: Entry) -> Result<()> {
-    insert_resource(paths, uri, entry, true)
+pub(crate) fn add_skill_file(
+    paths: &mut Paths,
+    uri: &str,
+    entry: Entry,
+    root: Option<&str>,
+) -> Result<()> {
+    insert_resource(paths, uri, entry, true, root)
 }
 
-fn insert_resource(paths: &mut Paths, uri: &str, entry: Entry, show_skill: bool) -> Result<()> {
-    let parts = uri_path(uri);
-    let skill_path = show_skill.then(|| {
-        let mut path = vec!["skills".into()];
+fn insert_resource(
+    paths: &mut Paths,
+    uri: &str,
+    entry: Entry,
+    show_skill: bool,
+    root: Option<&str>,
+) -> Result<()> {
+    let path = paths.resource_path(uri);
+    let alias = if show_skill && paths.naming == NamingPolicy::Posix {
+        let mut alias = vec!["skills".into()];
         if uri.starts_with("skill://") {
-            path.extend_from_slice(&parts[1..]);
+            alias.extend_from_slice(&path[2..]);
         } else {
-            path.push("~scheme".into());
-            path.extend_from_slice(&parts);
+            alias.push("~scheme".into());
+            alias.extend_from_slice(&path[1..]);
         }
-        path
-    });
-    let mut path = vec!["resources".into()];
-    path.extend(parts);
+        Some(alias)
+    } else {
+        None
+    };
     let id = paths.store(path, entry)?;
-    if let Some(alias) = skill_path {
+    if let Some(alias) = alias {
         ensure!(paths.path_id(alias, id)? == id, "conflicting skill path");
+    }
+    if show_skill
+        && paths.naming == NamingPolicy::Windows
+        && let Some(root) = root.or_else(|| windows_names::legacy_skill_root(uri))
+    {
+        paths
+            .bytes
+            .charge(size_of::<(usize, String)>() + root.len())?;
+        paths.windows_skill_roots.insert(id, root.into());
     }
     Ok(())
 }
@@ -346,12 +562,15 @@ impl Node {
 pub(crate) struct Tree {
     nodes: Vec<Node>,
     bytes: CatalogBudget,
+    naming: NamingPolicy,
+    windows_skill_files: BTreeSet<u64>,
 }
 
 impl Tree {
     /// Assign stable inode numbers for a mounted catalog, relocating prefix files to ~value.
-    pub(crate) fn build(paths: Paths) -> Result<Self> {
-        let mut tree = Self::empty(paths.bytes)?;
+    pub(crate) fn build(mut paths: Paths) -> Result<Self> {
+        let skill_files = paths.project_windows_skills()?;
+        let mut tree = Self::empty(paths.bytes, paths.naming)?;
         let mut entries = paths.entries;
         // A nonzero ino means the record moved into the tree on its first path.
         tree.bytes.charge(entries.len() * size_of::<u64>())?;
@@ -400,6 +619,11 @@ impl Tree {
         for node in &mut tree.nodes {
             node.sort_children();
         }
+        if !skill_files.is_empty() {
+            tree.bytes.charge(skill_files.len() * size_of::<u64>())?;
+            tree.windows_skill_files
+                .extend(skill_files.into_iter().map(|id| inodes[id]));
+        }
         Ok(tree)
     }
 
@@ -411,18 +635,27 @@ impl Tree {
             .1
             .bytes
             .clone();
-        let mut tree = Self::empty(bytes)?;
+        let naming = servers[0].1.naming;
+        let mut tree = Self::empty(bytes, naming)?;
+        let published = if naming == NamingPolicy::Windows {
+            windows_names::servers(servers.iter().map(|(name, _)| name.as_str()))?
+        } else {
+            Vec::new()
+        };
         let mut labels = Vec::with_capacity(servers.len());
         let mut roots = Vec::with_capacity(servers.len());
         let mut names = BTreeSet::new();
         for (server, (name, source)) in servers.into_iter().enumerate() {
             ensure!(!name.is_empty(), "server name cannot be empty");
-            let label = component(&name);
-            let directory = if NAMESPACES.contains(&name.as_str()) || name == "search" {
-                format!("~server-{name}")
-            } else {
-                label.clone()
-            };
+            let (label, directory) = published.get(server).cloned().unwrap_or_else(|| {
+                let label = component(&name);
+                let directory = if NAMESPACES.contains(&name.as_str()) || name == "search" {
+                    format!("~server-{name}")
+                } else {
+                    label.clone()
+                };
+                (label, directory)
+            });
             ensure!(
                 names.insert(directory.clone()),
                 "duplicate server name: {name}"
@@ -433,6 +666,12 @@ impl Tree {
             tree.nodes[0].nlink += 1;
             labels.push(label);
             roots.push(root);
+            tree.windows_skill_files.extend(
+                source
+                    .windows_skill_files
+                    .into_iter()
+                    .map(|ino| ino + offset),
+            );
             tree.nodes.extend(
                 source
                     .nodes
@@ -488,8 +727,18 @@ impl Tree {
                     if conflict {
                         for ino in origins {
                             let label = &labels[tree.nodes[(ino - ROOT) as usize].server];
-                            let name = bounded(format!("{label}:{name}"));
-                            tree.add_alias(parent, name, &[ino], &mut pending)?;
+                            if naming == NamingPolicy::Windows {
+                                let alias = format!("{label}~{name}");
+                                if matches!(tree.node(ino).unwrap().entry.kind, Kind::Tool(_)) {
+                                    let child = tree.clone_windows_tool(parent, ino, &alias)?;
+                                    tree.link(parent, alias, child)?;
+                                } else {
+                                    tree.add_alias(parent, alias, &[ino], &mut pending)?;
+                                }
+                            } else {
+                                let name = bounded(format!("{label}:{name}"));
+                                tree.add_alias(parent, name, &[ino], &mut pending)?;
+                            }
                         }
                     } else {
                         tree.add_alias(parent, name, &origins, &mut pending)?;
@@ -502,7 +751,7 @@ impl Tree {
         Ok(tree)
     }
 
-    fn empty(bytes: CatalogBudget) -> Result<Self> {
+    fn empty(bytes: CatalogBudget, naming: NamingPolicy) -> Result<Self> {
         bytes.charge(size_of::<Node>())?;
         Ok(Self {
             nodes: vec![Node {
@@ -513,6 +762,8 @@ impl Tree {
                 children: Vec::new(),
             }],
             bytes,
+            naming,
+            windows_skill_files: BTreeSet::new(),
         })
     }
 
@@ -578,20 +829,201 @@ impl Tree {
         }
     }
 
+    pub(crate) fn child(&self, node: &Node, name: &str) -> Option<u64> {
+        match self.naming {
+            NamingPolicy::Posix => node.child(name),
+            NamingPolicy::Windows => Self::windows_child(node, name).map(|(_, ino)| ino),
+        }
+    }
+
+    pub(crate) fn windows_child<'a>(node: &'a Node, name: &str) -> Option<(&'a str, u64)> {
+        let index = node
+            .children
+            .binary_search_by(|(key, _)| windows_names::cmp(key, name))
+            .ok()?;
+        let (published, ino) = &node.children[index];
+        Some((published, *ino))
+    }
+
+    fn clone_windows_tool(&mut self, parent: u64, original: u64, name: &str) -> Result<u64> {
+        let source = self.node(original).unwrap();
+        let server = source.server;
+        let mut entry = source.entry.clone();
+        let Kind::Tool(tool) = &mut entry.kind else {
+            unreachable!()
+        };
+        let descriptor = tool.executable.descriptor.as_ref().unwrap();
+        tool.executable.descriptor = Some(crate::tool::rename_descriptor(descriptor, name)?.into());
+        self.bytes
+            .charge(size_of::<Node>() + size_of::<Entry>() + entry.payload_bytes())?;
+        let ino = self.nodes.len() as u64 + ROOT;
+        self.nodes.push(Node {
+            parent,
+            server,
+            entry,
+            nlink: 1,
+            children: Vec::new(),
+        });
+        Ok(ino)
+    }
+
+    fn windows_namespace<'a>(namespace: Option<&'a str>, name: &str) -> Option<&'a str> {
+        namespace.or_else(|| NAMESPACES.into_iter().find(|fixed| *fixed == name))
+    }
+
+    fn min_tail(&self, tails: &mut [usize], ino: u64, namespace: Option<&str>) -> Result<usize> {
+        let mut children: Vec<_> = self.node(ino).unwrap().children.iter().collect();
+        let in_skills = namespace == Some("skills");
+        children.sort_by_key(|(name, _)| !windows_names::manifest_priority(name, in_skills));
+        let originals = children
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        let mut occupied = BTreeSet::new();
+        let mut tail = 0;
+        for (original, child) in children {
+            let tool = matches!(self.node(*child).unwrap().entry.kind, Kind::Tool(_));
+            let name = windows_names::unique(
+                original,
+                original.clone(),
+                windows_names::MAX_COMPONENT,
+                tool,
+                &mut occupied,
+                &originals,
+            )?;
+            tail = tail.max(
+                1 + windows_names::min_units(&name, tool)
+                    + self.min_tail(tails, *child, Self::windows_namespace(namespace, original))?,
+            );
+        }
+        tails[(ino - ROOT) as usize] = tail;
+        Ok(tail)
+    }
+
+    fn publish_windows(
+        &mut self,
+        ino: u64,
+        prefix: usize,
+        tails: &[usize],
+        namespace: Option<&str>,
+    ) -> Result<()> {
+        let index = (ino - ROOT) as usize;
+        let mut children = std::mem::take(&mut self.nodes[index].children);
+        let originals = children
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        let mut occupied = BTreeSet::new();
+        let in_skills = namespace == Some("skills");
+        children.sort_unstable_by(|(name, a), (other, b)| {
+            windows_names::manifest_priority(other, in_skills)
+                .cmp(&windows_names::manifest_priority(name, in_skills))
+                .then(name.cmp(other))
+                .then(a.cmp(b))
+        });
+        for (original, child) in &mut children {
+            let child_index = (*child - ROOT) as usize;
+            let with_slash = prefix + usize::from(ino != ROOT);
+            let limit = windows_names::MAX_PATH.saturating_sub(with_slash + tails[child_index]);
+            let tool = matches!(self.nodes[child_index].entry.kind, Kind::Tool(_));
+            let name = windows_names::shorten(original, limit, tool);
+            let name =
+                windows_names::unique(original, name, limit, tool, &mut occupied, &originals)?;
+            if *original != name {
+                self.bytes
+                    .charge(name.capacity().saturating_sub(original.capacity()))?;
+                if tool {
+                    if self.nodes[child_index].nlink > 1 {
+                        *child = self.clone_windows_tool(ino, *child, &name)?;
+                        self.nodes[child_index].nlink -= 1;
+                    } else {
+                        let Kind::Tool(tool) = &mut self.nodes[child_index].entry.kind else {
+                            unreachable!()
+                        };
+                        let descriptor = tool.executable.descriptor.as_ref().unwrap();
+                        let updated = crate::tool::rename_descriptor(descriptor, &name)?;
+                        self.bytes
+                            .charge(updated.len().saturating_sub(descriptor.len()))?;
+                        tool.executable.descriptor = Some(updated.into());
+                    }
+                }
+            }
+            if self.nodes[child_index].is_directory() {
+                self.publish_windows(
+                    *child,
+                    with_slash + windows_names::units(&name),
+                    tails,
+                    Self::windows_namespace(namespace, original),
+                )?;
+            }
+            *original = name;
+        }
+        children.sort_unstable_by(|(left, _), (right, _)| windows_names::cmp(left, right));
+        self.nodes[index].children = children;
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self, tools: &ToolForm) -> Result<()> {
+        let ToolForm::Executable(image) = tools else {
+            let ToolForm::Bash {
+                helper,
+                interpreter,
+            } = tools
+            else {
+                unreachable!()
+            };
+            return self.add_search(helper, interpreter);
+        };
+        self.bytes.charge(self.nodes.len() * size_of::<usize>())?;
+        let mut tails = vec![0; self.nodes.len()];
+        self.min_tail(&mut tails, ROOT, None)?;
+        self.publish_windows(ROOT, 0, &tails, None)?;
+        let server_roots: Vec<_> = self.nodes[0]
+            .children
+            .iter()
+            .filter(|(name, _)| !NAMESPACES.contains(&name.as_str()))
+            .cloned()
+            .collect();
+        for (name, root) in server_roots {
+            self.add_windows_search(root, &format!("{name}/"), image)?;
+        }
+        self.add_windows_search(ROOT, "", image)
+    }
+
+    fn add_windows_search(&mut self, root: u64, prefix: &str, image: &Arc<[u8]>) -> Result<()> {
+        let descriptor = crate::search::descriptor(self, root, prefix, &self.bytes)?;
+        self.add_node(
+            root,
+            "search.exe".into(),
+            Entry {
+                kind: Kind::Search(Executable::image(image, descriptor)),
+                ..Entry::default()
+            },
+        )?;
+        self.nodes[(root - ROOT) as usize]
+            .children
+            .sort_by(|(left, _), (right, _)| windows_names::cmp(left, right));
+        Ok(())
+    }
+
     pub(crate) fn node(&self, ino: u64) -> Option<&Node> {
         self.nodes.get(usize::try_from(ino.checked_sub(1)?).ok()?)
     }
 
-    pub(crate) fn add_search(&mut self, executable: &Path) -> Result<()> {
-        let script = crate::search::script(executable, self, &self.bytes)?;
+    pub(crate) fn is_windows_skill_file(&self, ino: u64) -> bool {
+        self.windows_skill_files.contains(&ino)
+    }
+
+    fn add_search(&mut self, executable: &Path, interpreter: &Path) -> Result<()> {
+        let script = crate::search::script(executable, interpreter, self, &self.bytes)?;
         self.bytes.charge(b"text/x-shellscript".len())?;
         self.add_node(
             ROOT,
             "search".into(),
             Entry {
-                kind: Kind::Search(script.into()),
+                kind: Kind::Search(Executable::script(script)),
                 attrs: BTreeMap::from([(MIME, b"text/x-shellscript".to_vec())]),
-                size: 0,
+                ..Entry::default()
             },
         )?;
         self.nodes[0].sort_children();
@@ -610,6 +1042,23 @@ impl Default for Paths {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn posix_catalog_keeps_the_upstream_entry_and_node_cost() {
+        assert_eq!(size_of::<Entry>(), 96);
+        assert_eq!(size_of::<Node>(), 144);
+        let mut paths = Paths::default();
+        let description = "x".repeat(1604);
+        for i in 0..10_000 {
+            let name = format!("{i:05}");
+            let uri = format!("test://catalog/{name}");
+            let desc = json!({"description":description, "name":name});
+            add_resource(&mut paths, &uri, Entry::resource(&uri, &desc)).unwrap();
+        }
+        let mut tree = Tree::build(paths).unwrap();
+        tree.finish(&ToolForm::bash("mcpfs")).unwrap();
+    }
 
     #[test]
     fn paths_are_unique_and_confined() {
@@ -683,13 +1132,30 @@ mod tests {
         let mut paths = Paths::default();
         let budget = paths.bytes.clone();
         let helper = Path::new("mcpfs");
+        let interpreter = Path::new("/nix/store/example-bash/bin/bash");
         let name = "lookup";
         let desc = json!({"inputSchema": {"type": "object"}, "description": "Find a record"});
-        let entry = paths.tool_entry(name, &desc, helper).unwrap();
+        let form = ToolForm::Bash {
+            helper: helper.into(),
+            interpreter: interpreter.into(),
+        };
+        let shebang = b"#!/nix/store/example-bash/bin/bash\n";
+        let helper_bytes =
+            crate::tool::quoted_len(helper.as_os_str().as_encoded_bytes(), 32).unwrap();
+        let short = Paths {
+            bytes: CatalogBudget::with_limit(
+                include_bytes!("tool.sh").len() + helper_bytes + shebang.len() - 1,
+            ),
+            ..Paths::default()
+        };
+        assert!(short.tool_entry(name, &desc, &form, name).is_err());
+        let entry = paths.tool_entry(name, &desc, &form, name).unwrap();
         let Kind::Tool(tool) = &entry.kind else {
             unreachable!()
         };
-        let tool_bytes = tool.script.len() + entry.attrs.values().map(Vec::len).sum::<usize>();
+        assert!(tool.executable.image.starts_with(shebang));
+        let tool_bytes =
+            tool.executable.image.len() + entry.attrs.values().map(Vec::len).sum::<usize>();
         let before = budget.remaining();
         paths
             .insert(vec!["tools".into(), name.into()], entry)
@@ -697,15 +1163,17 @@ mod tests {
         assert!(before - budget.remaining() >= tool_bytes);
 
         let tree = Tree::build(paths).unwrap();
-        let expected = crate::search::script(helper, &tree, &CatalogBudget::default()).unwrap();
+        let expected =
+            crate::search::script(helper, interpreter, &tree, &CatalogBudget::default()).unwrap();
+        assert!(expected.starts_with(shebang));
         // Leave the actual mount budget one byte short of its generated index.
         budget
             .charge(budget.remaining() - (expected.len() - 1))
             .unwrap();
-        assert!(crate::search::script(helper, &tree, &tree.bytes).is_err());
+        assert!(crate::search::script(helper, interpreter, &tree, &tree.bytes).is_err());
         let exact = CatalogBudget::with_limit(expected.len());
         assert_eq!(
-            crate::search::script(helper, &tree, &exact).unwrap(),
+            crate::search::script(helper, interpreter, &tree, &exact).unwrap(),
             expected
         );
         assert_eq!(exact.remaining(), 0);
@@ -724,7 +1192,7 @@ mod tests {
         let file = "repo://manual/SKILL.md";
         let child = "repo://manual/SKILL.md/revision";
         let directory = Entry::resource(dir, &json!({"mimeType": "inode/directory"}));
-        add_skill_file(&mut paths, dir, directory).unwrap();
+        add_skill_file(&mut paths, dir, directory, None).unwrap();
         // The ordinary catalog has a child below the file. The skill view
         // has no such child, so only the ordinary path moves under ~value.
         add_resource(&mut paths, file, Entry::resource(file, &Value::Null)).unwrap();
@@ -733,6 +1201,7 @@ mod tests {
             &mut paths,
             file,
             Entry::resource(file, &json!({"size": 42})),
+            None,
         )
         .unwrap();
         let mut tree = Tree::build(paths).unwrap();
@@ -750,11 +1219,11 @@ mod tests {
             tree.node(dir2).unwrap().parent
         );
 
-        tree.add_search(Path::new("mcpfs")).unwrap();
+        tree.finish(&ToolForm::bash("mcpfs")).unwrap();
         let Kind::Search(index) = &tree.node(inode_at(&tree, "search")).unwrap().entry.kind else {
             unreachable!()
         };
-        let index = std::str::from_utf8(index).unwrap();
+        let index = std::str::from_utf8(&index.image).unwrap();
         for path in [resource_path, skill_path] {
             assert!(index.contains(&format!("#[\"{path}\",")));
         }
@@ -767,11 +1236,11 @@ mod tests {
         // skills/~scheme/repo/manual/SKILL.md (6), including prefix reserves.
         for (limit, fits) in [(12, false), (13, true)] {
             let mut paths = Paths::with_limit(1, false, limit).unwrap().pop().unwrap();
-            let result = add_skill_file(&mut paths, uri, Entry::resource(uri, &json!({})));
+            let result = add_skill_file(&mut paths, uri, Entry::resource(uri, &json!({})), None);
             assert_eq!(result.is_ok(), fits);
             if fits {
                 let updated = Entry::resource(uri, &json!({"size": 42}));
-                add_skill_file(&mut paths, uri, updated).unwrap();
+                add_skill_file(&mut paths, uri, updated, None).unwrap();
                 assert_eq!(paths.paths.len(), 2);
                 assert_eq!(paths.entries.len(), 1);
                 assert_eq!(paths.entries[0].size, 42);
@@ -822,7 +1291,7 @@ mod tests {
             trees.push((name.into(), Tree::build(paths).unwrap()));
         }
         let mut tree = Tree::merge(trees).unwrap();
-        tree.add_search(Path::new("mcpfs")).unwrap();
+        tree.finish(&ToolForm::bash("mcpfs")).unwrap();
         let occurrences = 1 + tree
             .nodes
             .iter()
@@ -853,3 +1322,6 @@ mod tests {
         assert!(tree.node(lookup("search")).is_some());
     }
 }
+
+#[cfg(test)]
+mod windows_tests;

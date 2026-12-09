@@ -1,3 +1,4 @@
+# Modified in mcpmount, a project based on openai/mcpfs.
 [package]
 name = "mcpfs-vfs"
 version.workspace = true
@@ -9,17 +10,29 @@ description = "Read-only filesystem semantics for MCP servers"
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
-libc.workspace = true
 futures.workspace = true
+percent-encoding.workspace = true
 reqwest = { version = "0.13.2", default-features = false, features = ["json", "stream"] }
-nix = { version = "0.29", features = ["user"] }
 rmcp = { workspace = true, features = ["client", "reqwest-native-tls", "transport-streamable-http-client-reqwest", "transport-async-rw"] }
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sse-stream = "0.2.6"
 tokio.workspace = true
+tokio-util = "0.7"
 url.workspace = true
 zeroize = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+nix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects",
+    "Win32_System_SystemInformation", "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

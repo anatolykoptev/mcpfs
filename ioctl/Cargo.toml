@@ -1,15 +1,28 @@
+# Modified in mcpmount, a project based on openai/mcpfs.
 [package]
 name = "mcpfs-ioctl"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Linux tool invocation bridge shared by the mcpfs adapters"
+description = "Tool invocation bridge shared by the mcpfs adapters"
 
 [dependencies]
 anyhow.workspace = true
-libc.workspace = true
 mcpfs-vfs = { path = "../vfs" }
-nix = { version = "0.29", features = ["ioctl"] }
 serde_json.workspace = true
 tokio.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+base64.workspace = true
+libc = { workspace = true, features = ["extra_traits"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+nix = { version = "0.29", features = ["ioctl"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
+
+[dev-dependencies]
+base64.workspace = true
