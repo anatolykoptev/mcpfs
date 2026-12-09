@@ -1,7 +1,8 @@
+// Modified in OxMCP.
 use std::ops::Range;
 
-use mcpfs_vfs::FileKind;
 use nfs3_server::nfs3_types::nfs3::{fileid3, nfsstat3};
+use oxmcp_vfs::FileKind;
 
 pub const ROOT: fileid3 = 1;
 const DOT: u64 = 1;

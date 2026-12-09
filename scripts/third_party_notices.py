@@ -1,3 +1,4 @@
+# Modified in OxMCP.
 """Write the notices for the Rust crates used to build the release executables.
 
 Usage: third_party_notices.py [--target TRIPLE] SOURCE_DIR OUTPUT_FILE
@@ -13,31 +14,31 @@ import subprocess
 WINDOWS = "x86_64-pc-windows-msvc"
 MACOS = "aarch64-apple-darwin"
 WINDOWS_HEADER = """\
-mcpmount third-party notices
+oxmcp third-party notices
 
-mcpmount.exe and mcpfs.exe are built from the Rust crates below, including
+oxmcp.exe and oxmcp-tool.exe are built from the Rust crates below, including
 procedural macros that run only at build time. Each entry gives the crate's
 declared license and the license files shipped in its package.
-mcpmount.exe also links winfsp and winfsp-sys (GPL-3.0), so it is distributed
-under GPL-3.0; see LICENSE-GPL-3.0.txt. mcpmount's own code is under the Apache
+oxmcp.exe also links winfsp and winfsp-sys (GPL-3.0), so it is distributed
+under GPL-3.0; see LICENSE-GPL-3.0.txt. oxmcp's own code is under the Apache
 License 2.0 in LICENSE, with the attribution in NOTICE.
 
 The complete source of each release, with every Rust dependency, is
-mcpmount-VERSION-source.zip on https://github.com/Xopoko/mcpmount/releases
-next to the Windows zip. mcpmount.exe and that source taken as a whole are
+oxmcp-VERSION-source.zip on https://github.com/anatolykoptev/oxmcp/releases
+next to the Windows zip. oxmcp.exe and that source taken as a whole are
 distributed under GPL-3.0.
 """
 MACOS_HEADER = """\
-mcpmount third-party notices
+oxmcp third-party notices
 
-mcpmount and mcpfs are built from the Rust crates below, including procedural
+oxmcp and oxmcp-tool are built from the Rust crates below, including procedural
 macros that run only at build time. Each entry gives the crate's declared
 license and the license files shipped in its package. Neither executable links
-GPL code. mcpmount's own code is under the Apache License 2.0 in LICENSE, with
+GPL code. oxmcp's own code is under the Apache License 2.0 in LICENSE, with
 the attribution in NOTICE.
 
 The complete source of each release, with every Rust dependency, is
-mcpmount-VERSION-source.zip on https://github.com/Xopoko/mcpmount/releases.
+oxmcp-VERSION-source.zip on https://github.com/anatolykoptev/oxmcp/releases.
 """
 WINFSP = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp"
 LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|notice|unlicense|copyright)", re.I)
@@ -50,7 +51,7 @@ def linked_crates(src, target):
     packages = {p["id"]: p for p in meta["packages"]}
     nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
     members = set(meta["workspace_members"])
-    roots = [i for i in members if packages[i]["name"] in ("mcpmount", "mcpfs")]
+    roots = [i for i in members if packages[i]["name"] in ("oxmcp", "oxmcp-tool")]
     assert len(roots) == 2, roots
     seen, stack = set(), roots
     while stack:

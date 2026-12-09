@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 use std::ffi::OsStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,8 +7,8 @@ use fuser::{
     FileAttr, FileType, Filesystem, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
     ReplyIoctl, ReplyOpen, ReplyXattr, Request,
 };
-use mcpfs_ioctl::{Ioctls, Prepared, errno, listxattr};
-use mcpfs_vfs::{Attr, FileKind, Vfs};
+use oxmcp_ioctl::{Ioctls, Prepared, errno, listxattr};
+use oxmcp_vfs::{Attr, FileKind, Vfs};
 use tokio::runtime::Handle;
 
 const TTL: Duration = Duration::from_secs(1);

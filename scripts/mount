@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Modified in mcpmount, a project based on openai/mcpfs.
+# Modified in OxMCP.
 set -euo pipefail
 usage() {
   echo 'usage: mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]'
@@ -41,4 +42,4 @@ fi
 dir=${dir%x}
 mkdir -p -- "$dir"
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-exec cargo run --manifest-path "$root/Cargo.toml" --locked -p mcpmount -- mount "$@"
+exec cargo run --manifest-path "$root/Cargo.toml" --locked -p oxmcp -- mount "$@"

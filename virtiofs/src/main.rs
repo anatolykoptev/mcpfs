@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 #[cfg(target_os = "linux")]
 mod fs;
 #[cfg(target_os = "linux")]
@@ -9,7 +10,7 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 use {
     anyhow::{Context, Result, ensure},
-    mcpfs_vfs::{MountOptions, OpenLimits, Vfs, parse_mount},
+    oxmcp_vfs::{MountOptions, OpenLimits, Vfs, parse_mount},
     signal_hook_registry::SigId,
     std::ffi::OsString,
     std::fs::{remove_file, symlink_metadata},
@@ -27,11 +28,11 @@ use {
 
 #[cfg(target_os = "linux")]
 const USAGE: &str = "Usage:
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] URL SOCKET [options] [tool filters]
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SOCKET --server NAME URL [--request-timeout SECONDS] [options] [tool filters] ...
+  oxmcp-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] URL SOCKET [options] [tool filters]
+  oxmcp-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SOCKET --server NAME URL [--request-timeout SECONDS] [options] [tool filters] ...
 
-Use the existing mcpfs mount options with a Unix socket path in place of the
-mountpoint. PATH is the absolute path to the mcpfs helper inside the guest.
+Use the existing oxmcp mount options with a Unix socket path in place of the
+mountpoint. PATH is the absolute path to the oxmcp-tool helper inside the guest.
 For each HTTP server, --bearer-token-command PROGRAM supplies a refreshable bearer token.
 --policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
 --policy-timeout SECONDS sets its time limit, up to 300 seconds (default 5).
@@ -193,7 +194,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
             // The vhost API blocks in accept/wait. On a signal, the process exit
             // closes the listener and connection after the main task cleans up.
             thread::Builder::new()
-                .name("mcpfs-vhost".into())
+                .name("oxmcp-vhost".into())
                 .spawn(move || {
                     let result = transport::serve(fs, &mut listener);
                     drop(listener);
@@ -220,7 +221,7 @@ mod tests {
     #[test]
     fn missing_guest_id_value_identifies_the_option() {
         for flag in ["--uid", "--gid"] {
-            let args = ["--guest-helper", "/usr/bin/mcpfs", flag].map(OsString::from);
+            let args = ["--guest-helper", "/usr/bin/oxmcp-tool", flag].map(OsString::from);
             assert_eq!(
                 run(&args).unwrap_err().to_string(),
                 format!("{flag} requires a numeric ID")
@@ -234,7 +235,7 @@ fn main() -> ExitCode {
     match run(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("mcpfs-virtiofs: {error:#}");
+            eprintln!("oxmcp-virtiofs: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -242,6 +243,6 @@ fn main() -> ExitCode {
 
 #[cfg(not(target_os = "linux"))]
 fn main() -> ExitCode {
-    eprintln!("mcpfs-virtiofs: Linux only");
+    eprintln!("oxmcp-virtiofs: Linux only");
     ExitCode::FAILURE
 }

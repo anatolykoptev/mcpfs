@@ -1,8 +1,9 @@
+// Modified in OxMCP.
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
-use mcpfs_ioctl::windows::{APPEND, RUN, WAIT};
+use oxmcp_ioctl::windows::{APPEND, RUN, WAIT};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -299,7 +300,7 @@ fn stop_pipe(pid: u32) -> String {
         unsafe { ProcessIdToSessionId(std::process::id(), &mut session) },
         0
     );
-    format!(r"\\.\pipe\mcpmount-stop-{session}-{pid}")
+    format!(r"\\.\pipe\oxmcp-stop-{session}-{pid}")
 }
 
 #[test]
@@ -400,12 +401,12 @@ fn shim_reparse_data_preserves_the_unc_display_path() -> Result<()> {
         (name(len(8), len(10)), name(len(12), len(14)))
     };
     for unc in [
-        r"\\?\UNC\server\share\mcpfs.exe",
-        r"\\server\share\mcpfs.exe",
+        r"\\?\UNC\server\share\oxmcp-tool.exe",
+        r"\\server\share\oxmcp-tool.exe",
     ] {
         let (substitute, print) = decode(&reparse::encode_shim_link(Path::new(unc))?);
-        assert_eq!(substitute, r"\??\UNC\server\share\mcpfs.exe");
-        assert_eq!(print, r"\\server\share\mcpfs.exe");
+        assert_eq!(substitute, r"\??\UNC\server\share\oxmcp-tool.exe");
+        assert_eq!(print, r"\\server\share\oxmcp-tool.exe");
     }
     let (_, local) = decode(&reparse::shim_link(&fixture())?);
     assert!(local.ends_with(r"tests\mcp_server.py"));

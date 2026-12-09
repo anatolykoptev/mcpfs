@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -349,7 +350,7 @@ mod tests {
         let build_indexes = |budget: &CatalogBudget| -> Result<_> {
             Ok((
                 script(
-                    Path::new("mcpfs"),
+                    Path::new("oxmcp-tool"),
                     Path::new(crate::DEFAULT_BASH),
                     &tree,
                     budget,

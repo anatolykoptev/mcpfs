@@ -1,11 +1,12 @@
+// Modified in OxMCP.
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mcpfs_ioctl::windows::{ControlError, OpenControl};
-use mcpfs_ioctl::{ByteBudget, ProtocolError};
-use mcpfs_vfs::{Attr, FileKind, FsError, InodeKind, ROOT, Vfs};
+use oxmcp_ioctl::windows::{ControlError, OpenControl};
+use oxmcp_ioctl::{ByteBudget, ProtocolError};
+use oxmcp_vfs::{Attr, FileKind, FsError, InodeKind, ROOT, Vfs};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, watch};
 use windows::Win32::Foundation::{
@@ -55,7 +56,7 @@ const WRITE_ACCESS: u32 = FILE_WRITE_DATA
 pub fn volume_params() -> VolumeParams {
     let mut params = VolumeParams::new();
     params
-        .filesystem_name("MCPMOUNT")
+        .filesystem_name("OXMCP")
         .read_only_volume(true)
         .case_sensitive_search(false)
         .case_preserved_names(true)
@@ -530,7 +531,7 @@ impl FileSystemContext for Mount {
     fn get_volume_info(&self, out: &mut VolumeInfo) -> Result<()> {
         out.total_size = 1024 * 1024 * 1024;
         out.free_size = 0;
-        out.set_volume_label("mcpmount");
+        out.set_volume_label("oxmcp");
         Ok(())
     }
 

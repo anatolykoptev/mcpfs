@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use super::*;
 use serde_json::json;
 use std::io::Write;
@@ -38,7 +39,7 @@ fn shell(desc: &Value, args: &[&str]) -> Output {
 fn shell_script(script: &[u8], args: &[&str]) -> Output {
     static NEXT_SCRIPT: AtomicUsize = AtomicUsize::new(0);
     let path = std::env::temp_dir().join(format!(
-        "mcpfs-tool-{}-{}",
+        "oxmcp-tool-{}-{}",
         std::process::id(),
         NEXT_SCRIPT.fetch_add(1, Ordering::Relaxed)
     ));

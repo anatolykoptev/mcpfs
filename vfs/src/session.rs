@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,12 @@ use crate::{
     report, tree,
 };
 
+/// The single-server default token, read from the mounting process's environment.
+pub(crate) const TOKEN_ENV: &str = "OXMCP_BEARER_TOKEN";
+/// Deprecated spelling of [`TOKEN_ENV`] from the project OxMCP is based on; removed in v0.2.0.
 pub(crate) const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
+/// Every default-token spelling, none of which a child process may inherit.
+pub(crate) const HIDDEN_TOKEN_ENVS: [&str; 2] = [TOKEN_ENV, LEGACY_TOKEN_ENV];
 
 const TIMEOUT_FLAG: &str = "--request-timeout";
 /// Deprecated spelling of [`TIMEOUT_FLAG`] from the fork; same field, removed in v0.2.0.
@@ -304,7 +310,13 @@ impl Server {
             );
             Ok(Some(token))
         } else if self.name.is_none() && self.uri != "stdio://" {
-            Ok(std::env::var(LEGACY_TOKEN_ENV).ok())
+            let (token, legacy) = default_env_token(|name| std::env::var(name).ok());
+            if legacy {
+                report(format_args!(
+                    "{LEGACY_TOKEN_ENV} is deprecated, use {TOKEN_ENV}"
+                ));
+            }
+            Ok(token)
         } else {
             Ok(None)
         }
@@ -328,8 +340,22 @@ impl Server {
     }
 }
 
+/// The default token and whether it came from the deprecated spelling. The new name wins.
+fn default_env_token(get: impl Fn(&str) -> Option<String>) -> (Option<String>, bool) {
+    match get(TOKEN_ENV) {
+        Some(token) => (Some(token), false),
+        None => {
+            let token = get(LEGACY_TOKEN_ENV);
+            let legacy = token.is_some();
+            (token, legacy)
+        }
+    }
+}
+
 fn token_environment(servers: &[Server]) -> Arc<[String]> {
-    std::iter::once(LEGACY_TOKEN_ENV.to_owned())
+    HIDDEN_TOKEN_ENVS
+        .into_iter()
+        .map(str::to_owned)
         .chain(servers.iter().filter_map(|server| server.token_env.clone()))
         .collect()
 }
@@ -727,7 +753,7 @@ mod tests {
             start_servers(
                 servers,
                 NamingPolicy::Posix,
-                ToolForm::bash("mcpfs"),
+                ToolForm::bash("oxmcp-tool"),
                 std::future::pending(),
             ),
         )
@@ -1346,9 +1372,31 @@ mod tests {
         let Some(credential::Auth::Command(helper)) = servers[0].auth(None, token_envs) else {
             panic!("expected a credential helper");
         };
-        let expected = ["MCPFS_BEARER_TOKEN", "A_TOKEN", "B_TOKEN"];
+        let expected = [
+            "OXMCP_BEARER_TOKEN",
+            "MCPFS_BEARER_TOKEN",
+            "A_TOKEN",
+            "B_TOKEN",
+        ];
         assert_eq!(helper.hidden_env(), expected);
         assert_eq!(policy.hidden_env(), expected);
+    }
+
+    #[test]
+    fn default_token_prefers_the_new_name_and_flags_the_deprecated_one() {
+        fn env<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
+            |name| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        }
+        let both = [("OXMCP_BEARER_TOKEN", "new"), ("MCPFS_BEARER_TOKEN", "old")];
+        assert_eq!(default_env_token(env(&both)), (Some("new".into()), false));
+        let legacy = [("MCPFS_BEARER_TOKEN", "old")];
+        assert_eq!(default_env_token(env(&legacy)), (Some("old".into()), true));
+        assert_eq!(default_env_token(env(&[])), (None, false));
     }
 
     fn mount_args(extra: &[&str]) -> Vec<OsString> {
@@ -1618,7 +1666,7 @@ mod tests {
         let error = start_servers(
             servers,
             NamingPolicy::Posix,
-            ToolForm::bash("mcpfs"),
+            ToolForm::bash("oxmcp-tool"),
             std::future::pending(),
         )
         .await
@@ -1824,7 +1872,7 @@ mod tests {
         let error = start_servers(
             servers,
             NamingPolicy::Posix,
-            ToolForm::bash("mcpfs"),
+            ToolForm::bash("oxmcp-tool"),
             std::future::pending(),
         )
         .await

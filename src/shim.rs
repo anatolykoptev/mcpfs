@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
@@ -144,8 +145,8 @@ pub(super) fn run(args: &[OsString]) -> anyhow::Result<std::process::ExitCode> {
     use std::process::ExitCode;
 
     use anyhow::{Context, bail};
-    use mcpfs_ioctl::{windows::Client, write_result};
-    use mcpfs_vfs::{Descriptor, search_index, tool_input};
+    use oxmcp_ioctl::{windows::Client, write_result};
+    use oxmcp_vfs::{Descriptor, search_index, tool_input};
 
     // On Windows current_exe gets the loaded image path from GetModuleFileNameW.
     let client = Client::open(&std::env::current_exe()?)?;
@@ -253,7 +254,7 @@ mod tests {
         };
         (
             pretty,
-            serde_json::from_slice(&mcpfs_vfs::tool_input(&input).unwrap()).unwrap(),
+            serde_json::from_slice(&oxmcp_vfs::tool_input(&input).unwrap()).unwrap(),
         )
     }
 
@@ -347,7 +348,7 @@ mod tests {
             let ToolArgs::Invoke { input, .. } = parse_args(&args, "{}", true).unwrap() else {
                 panic!()
             };
-            assert!(mcpfs_vfs::tool_input(&input).is_err(), "{args:?}");
+            assert!(oxmcp_vfs::tool_input(&input).is_err(), "{args:?}");
         }
     }
 }

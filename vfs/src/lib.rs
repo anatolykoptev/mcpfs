@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 mod cache;
 mod catalog_budget;
 mod catalog_result;
@@ -114,10 +115,10 @@ fn report(args: std::fmt::Arguments<'_>) {
     }
     #[cfg(any(windows, target_os = "macos"))]
     if let Some(sink) = DIAGNOSTIC_SINK.get() {
-        sink(format_args!("mcpfs: {args}"));
+        sink(format_args!("oxmcp: {args}"));
         return;
     }
-    let _ = writeln!(io::stderr().lock(), "mcpfs: {args}");
+    let _ = writeln!(io::stderr().lock(), "oxmcp: {args}");
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -945,7 +946,7 @@ mod tests {
     async fn excluded_tool_cannot_be_looked_up_opened_listed_or_invoked() {
         let args = fixture_args(&["--exclude-tool", "rpc_error", "--exclude-tool", "lookup"]);
         let (_, servers, _) = parse_mount(&args).unwrap();
-        let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("mcpfs"), None)
+        let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();
         let tools = vfs.lookup(ROOT, OsStr::new("tools")).unwrap().ino;
@@ -986,7 +987,7 @@ mod tests {
         let captured = Captured::start();
         let args = fixture_args(&["--deny-tool", "no_such_tool", "--deny-tool", "lookup"]);
         let (_, servers, _) = parse_mount(&args).unwrap();
-        let (_vfs, sessions) = Vfs::connect(servers, MountOptions::posix("mcpfs"), None)
+        let (_vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();
         let lines = captured.lines();

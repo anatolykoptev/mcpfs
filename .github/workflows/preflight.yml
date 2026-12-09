@@ -54,7 +54,7 @@ jobs:
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mcpmount-linux-arm64
-          path: target/debug/mcpmount
+          name: oxmcp-linux-arm64
+          path: target/debug/oxmcp
           if-no-files-found: error
           retention-days: 3

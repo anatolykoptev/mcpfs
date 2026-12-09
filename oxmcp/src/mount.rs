@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
@@ -7,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use mcpfs_vfs::{MountOptions, OpenLimits, Vfs, parse_mount};
+use oxmcp_vfs::{MountOptions, OpenLimits, Vfs, parse_mount};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use windows::Win32::System::LibraryLoader::{
@@ -31,15 +32,15 @@ use crate::security::{check, for_current_user, owned_handle};
 use crate::stop_pipe;
 
 const SYNOPSIS: &str = "\
-mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]
-mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]...
-mcpmount unmount PID
+oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]
+oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]...
+oxmcp unmount PID
 
 MOUNTPOINT is a drive letter (M:) or a new directory inside an existing directory.
 The mount runs in the foreground. Press Ctrl+C or use unmount PID to stop it.";
 
 fn usage() -> String {
-    format!("{SYNOPSIS}\n{}", mcpfs_vfs::MOUNT_OPTIONS_HELP)
+    format!("{SYNOPSIS}\n{}", oxmcp_vfs::MOUNT_OPTIONS_HELP)
 }
 
 static SHUTDOWN: OnceLock<Shutdown> = OnceLock::new();
@@ -186,7 +187,7 @@ fn init_winfsp() -> Result<()> {
 fn mount(args: &[OsString]) -> Result<()> {
     let (path, servers, request_timeout) = parse_mount(args)?;
     let path = mountpoint(path)?;
-    let shim = std::env::current_exe()?.with_file_name("mcpfs.exe");
+    let shim = std::env::current_exe()?.with_file_name("oxmcp-tool.exe");
     let image = std::fs::read(&shim).with_context(|| {
         format!(
             "reading the tool shim next to the adapter: {}",
@@ -206,7 +207,7 @@ fn mount(args: &[OsString]) -> Result<()> {
             .context("opening the unmount pipe")?;
         let listener = runtime.spawn(async move {
             if let Err(error) = stop_pipe::serve(pipe, shutdown).await {
-                diagnostics::report(format_args!("mcpmount: stop pipe: {error}"));
+                diagnostics::report(format_args!("oxmcp: stop pipe: {error}"));
                 shutdown.request();
             }
         });
@@ -247,7 +248,7 @@ fn mount(args: &[OsString]) -> Result<()> {
             let (failed, readiness_error) = std::sync::mpsc::sync_channel(1);
             diagnostics::report_result(
                 format_args!(
-                    "mcpmount: mounted {} (PID {})",
+                    "oxmcp: mounted {} (PID {})",
                     path.display(),
                     std::process::id()
                 ),
@@ -290,7 +291,7 @@ pub fn run() -> Result<()> {
         [command, flag]
             if command == "unmount" && matches!(flag.to_str(), Some("--help" | "-h")) =>
         {
-            writeln!(io::stdout().lock(), "mcpmount unmount PID")?;
+            writeln!(io::stdout().lock(), "oxmcp unmount PID")?;
             Ok(())
         }
         [command, pid] if command == "unmount" => {

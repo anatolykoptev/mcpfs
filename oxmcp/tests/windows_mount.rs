@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 #![cfg(windows)]
 
 #[path = "windows_mount/regressions.rs"]
@@ -18,11 +19,11 @@ use serde_json::{Value, json};
 use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, GetLogicalDrives, WRITE_DAC};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-const ADAPTER: &str = env!("CARGO_BIN_EXE_mcpmount");
+const ADAPTER: &str = env!("CARGO_BIN_EXE_oxmcp");
 const BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
 static VOLUME_TEST: Mutex<()> = Mutex::new(());
 
-/// Builds `mcpfs.exe` once per run and puts it next to the adapter. Every
+/// Builds `oxmcp-tool.exe` once per run and puts it next to the adapter. Every
 /// mount needs it, and a clean target directory does not have it yet.
 fn shim() -> Result<()> {
     static BUILT: OnceLock<Result<(), String>> = OnceLock::new();
@@ -41,7 +42,7 @@ fn build_shim() -> Result<()> {
         "build",
         "--locked",
         "-p",
-        "mcpfs",
+        "oxmcp-tool",
         "--message-format=json-render-diagnostics",
     ]);
     if !cfg!(debug_assertions) {
@@ -51,10 +52,10 @@ fn build_shim() -> Result<()> {
     let built = stdout(&output)?
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|message| message["target"]["name"] == "mcpfs")
+        .filter(|message| message["target"]["name"] == "oxmcp-tool")
         .find_map(|message| message["executable"].as_str().map(PathBuf::from))
-        .context("cargo reported no mcpfs executable")?;
-    let shim = Path::new(ADAPTER).with_file_name("mcpfs.exe");
+        .context("cargo reported no oxmcp-tool executable")?;
+    let shim = Path::new(ADAPTER).with_file_name("oxmcp-tool.exe");
     // Compare contents: the shim may be the built file itself, a hard link to
     // it, or a copy that a parallel run with the same target directory made.
     // Replace the directory entry instead of writing through it, so a Cargo
@@ -194,17 +195,17 @@ fn json_output(output: &Output) -> Result<Value> {
 fn powershell(root: &Path, script: &str) -> Result<Output> {
     let output = command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command",
-            "$ErrorActionPreference = 'Stop'; Set-Location -LiteralPath $env:MCPFS_TEST_ROOT; & ([scriptblock]::Create($env:MCPFS_TEST_SCRIPT)); exit $LASTEXITCODE"])
-        .env("MCPFS_TEST_ROOT", root)
-        .env("MCPFS_TEST_SCRIPT", script)
+            "$ErrorActionPreference = 'Stop'; Set-Location -LiteralPath $env:OXMCP_TEST_ROOT; & ([scriptblock]::Create($env:OXMCP_TEST_SCRIPT)); exit $LASTEXITCODE"])
+        .env("OXMCP_TEST_ROOT", root)
+        .env("OXMCP_TEST_SCRIPT", script)
         .output()?;
     Ok(output)
 }
 
 fn bash(root: &Path, script: &str) -> Result<Output> {
     let output = command(BASH)
-        .args(["-lc", &format!(r#"cd -- "$MCPFS_TEST_ROOT" && {script}"#)])
-        .env("MCPFS_TEST_ROOT", root.to_string_lossy().replace('\\', "/"))
+        .args(["-lc", &format!(r#"cd -- "$OXMCP_TEST_ROOT" && {script}"#)])
+        .env("OXMCP_TEST_ROOT", root.to_string_lossy().replace('\\', "/"))
         .output()?;
     Ok(output)
 }
@@ -275,14 +276,14 @@ fn check_console_output(root: &Path, work: &Path) -> Result<()> {
     let receipt = work.join("console-cp.txt");
     let script = r#"
         $ErrorActionPreference = 'Stop'
-        $consoleCommand = '/d /s /c "chcp 866 >nul && "%MCPFS_TEST_ROOT%tools\do_stuff.exe" --help && chcp >"%MCPFS_TEST_CONSOLE_FILE%""'
+        $consoleCommand = '/d /s /c "chcp 866 >nul && "%OXMCP_TEST_ROOT%tools\do_stuff.exe" --help && chcp >"%OXMCP_TEST_CONSOLE_FILE%""'
         $consoleProcess = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList $consoleCommand -WindowStyle Hidden -Wait -PassThru
         exit $consoleProcess.ExitCode
     "#;
     let output = command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("MCPFS_TEST_ROOT", root)
-        .env("MCPFS_TEST_CONSOLE_FILE", &receipt)
+        .env("OXMCP_TEST_ROOT", root)
+        .env("OXMCP_TEST_CONSOLE_FILE", &receipt)
         .output()?;
     stdout(&output)?;
     let bytes = fs::read(receipt)?;
@@ -510,7 +511,7 @@ fn mounted_tool_exits_on_volume_loss() -> Result<()> {
         );
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         assert!(
-            diagnostic.starts_with("mcpfs: ") && diagnostic.contains("mounted tool"),
+            diagnostic.starts_with("oxmcp: ") && diagnostic.contains("mounted tool"),
             "{diagnostic}"
         );
         eventually(Duration::from_secs(5), || Ok(!root.exists()))?;
@@ -588,7 +589,7 @@ fn unmount_rejects_an_endpoint_owned_by_a_different_pid() -> Result<()> {
     let mut session = 0;
     assert_ne!(unsafe { ProcessIdToSessionId(pid, &mut session) }, 0);
     let wrong_pid = pid + 1;
-    let path = format!(r"\\.\pipe\mcpmount-stop-{session}-{wrong_pid}");
+    let path = format!(r"\\.\pipe\oxmcp-stop-{session}-{wrong_pid}");
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

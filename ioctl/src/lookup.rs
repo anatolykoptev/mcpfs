@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 //! Portable name encoding and per-call state for the filesystem lookup channel.
 
 use std::io::{self, Write};
@@ -5,7 +6,7 @@ use std::slice::Iter;
 use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use mcpfs_vfs::ToolStatus;
+use oxmcp_vfs::ToolStatus;
 use serde_json::{Map, Value};
 use tokio::sync::OwnedSemaphorePermit;
 

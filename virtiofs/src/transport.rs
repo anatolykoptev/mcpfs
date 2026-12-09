@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +11,7 @@ use fuse_backend_rs::abi::fuse_abi::{
 use fuse_backend_rs::api::filesystem::FileSystem;
 use fuse_backend_rs::api::server::{MAX_BUFFER_SIZE, Server};
 use fuse_backend_rs::transport::{FuseBuf, Reader, VirtioFsWriter, Writer};
-use mcpfs_ioctl::{FRAME, Prepared, RUN, Run};
+use oxmcp_ioctl::{FRAME, Prepared, RUN, Run};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vhost::vhost_user::message::{VhostUserProtocolFeatures, VhostUserVirtioFeatures};
 use vhost::vhost_user::{Error as VhostError, Listener};
@@ -131,18 +132,18 @@ impl Job {
             return false;
         }
         let len = send().unwrap_or_else(|error| {
-            eprintln!("mcpfs-virtiofs: sending guest response: {error}");
+            eprintln!("oxmcp-virtiofs: sending guest response: {error}");
             0
         });
         if let Err(error) =
             ring.get_queue_mut()
                 .add_used(self.chain.memory(), self.chain.head_index(), len as u32)
         {
-            eprintln!("mcpfs-virtiofs: returning guest descriptor: {error}");
+            eprintln!("oxmcp-virtiofs: returning guest descriptor: {error}");
             return false;
         }
         if let Err(error) = ring.signal_used_queue() {
-            eprintln!("mcpfs-virtiofs: notifying guest: {error}");
+            eprintln!("oxmcp-virtiofs: notifying guest: {error}");
         }
         len != 0
     }
@@ -339,7 +340,7 @@ impl Backend {
         {
             Ok(len) => Ok(Dispatch::Done(len)),
             Err(error) => {
-                eprintln!("mcpfs-virtiofs: handling guest request: {error}");
+                eprintln!("oxmcp-virtiofs: handling guest request: {error}");
                 job.error(&header, libc::EINVAL)
             }
         }
@@ -449,7 +450,7 @@ impl VhostUserBackend for Backend {
                 Ok(available) => available,
                 Err(error) => {
                     // A malformed guest index must not stop the epoll worker.
-                    eprintln!("mcpfs-virtiofs: reading guest queue: {error}");
+                    eprintln!("oxmcp-virtiofs: reading guest queue: {error}");
                     return Ok(());
                 }
             };
@@ -479,7 +480,7 @@ pub(crate) fn serve(fs: GuestFs, listener: &mut Listener) -> Result<()> {
         opens: Arc::new(Semaphore::new(IN_FLIGHT_OPENS)),
         calls: Arc::new(Semaphore::new(IN_FLIGHT_CALLS)),
     });
-    let mut daemon = VhostUserDaemon::new("mcpfs-virtiofs".into(), backend, memory)
+    let mut daemon = VhostUserDaemon::new("oxmcp-virtiofs".into(), backend, memory)
         .map_err(|error| anyhow!("creating vhost-user daemon: {error}"))?;
     daemon
         .start(listener)

@@ -1,19 +1,20 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 mod fs;
 
 use anyhow::{Context, Result, ensure};
 use fuser::MountOption;
-use mcpfs_vfs::{MountOptions, ToolForm, Vfs, parse_mount};
+use oxmcp_vfs::{MountOptions, ToolForm, Vfs, parse_mount};
 use std::ffi::{CString, OsStr, OsString};
 use std::path::{Path, PathBuf};
 use tokio::runtime::Runtime;
 
 const SYNOPSIS: &str = "\
-mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-file PATH | --bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]
-mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-file PATH | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]...";
+oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-file PATH | --bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]
+oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-file PATH | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]...";
 
 fn usage() -> String {
-    format!("{SYNOPSIS}\n\n{}", mcpfs_vfs::MOUNT_OPTIONS_HELP)
+    format!("{SYNOPSIS}\n\n{}", oxmcp_vfs::MOUNT_OPTIONS_HELP)
 }
 
 fn executable_interpreter(path: &Path) -> bool {
@@ -66,7 +67,7 @@ fn mount(args: &[OsString]) -> Result<bool> {
         fs,
         mountpoint,
         &[
-            MountOption::FSName("mcpfs".into()),
+            MountOption::FSName("oxmcp".into()),
             MountOption::RO,
             MountOption::DefaultPermissions,
             MountOption::NoDev,
@@ -94,7 +95,7 @@ pub fn run() -> Result<bool> {
             Ok(true)
         }
         [op, rest @ ..] if op == "mount" => mount(rest),
-        _ => mcpfs::run_helper(&args),
+        _ => oxmcp_tool::run_helper(&args),
     }
 }
 
@@ -106,7 +107,7 @@ mod tests {
 
     #[test]
     fn bash_resolution_prefers_executable_default_and_skips_non_executable_files() {
-        let root = Path::new("/tmp").join(format!("mcpfs-bash-{}", std::process::id()));
+        let root = Path::new("/tmp").join(format!("oxmcp-bash-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let blocked = root.join("blocked");
         let usable = root.join("usable");

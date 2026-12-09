@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 #![cfg(unix)]
 
 use std::fs::{self, File};
@@ -10,7 +11,7 @@ use std::process::{self, Command, Stdio};
 fn search_exits_cleanly_after_stdout_closes() {
     // One match fails at the final flush; thousands fail while matches are printed.
     for rows in [1, 4096] {
-        let path = std::env::temp_dir().join(format!("mcpfs-search-{}-{rows}.sh", process::id()));
+        let path = std::env::temp_dir().join(format!("oxmcp-search-{}-{rows}.sh", process::id()));
         let mut script = BufWriter::new(File::create_new(&path).unwrap());
         for row in 0..rows {
             writeln!(script, "#[\"tools/example-{row}\",\"example\"]").unwrap();
@@ -19,7 +20,7 @@ fn search_exits_cleanly_after_stdout_closes() {
 
         let (reader, writer) = UnixStream::pair().unwrap();
         drop(reader);
-        let output = Command::new(env!("CARGO_BIN_EXE_mcpfs"))
+        let output = Command::new(env!("CARGO_BIN_EXE_oxmcp-tool"))
             .arg("search")
             .arg(&path)
             .arg("example")

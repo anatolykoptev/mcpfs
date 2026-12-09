@@ -1,6 +1,7 @@
 # Modified in mcpmount, a project based on openai/mcpfs.
+# Modified in OxMCP.
 [package]
-name = "mcpfs-vfs"
+name = "oxmcp-vfs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

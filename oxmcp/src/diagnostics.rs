@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::OnceLock;
@@ -17,7 +18,7 @@ pub fn install() -> io::Result<()> {
     let (send, receive) = mpsc::sync_channel::<Line>(32);
     // stderr can belong to a stopped reader. No request or shutdown path joins this worker.
     std::thread::Builder::new()
-        .name("mcpfs-stderr".into())
+        .name("oxmcp-stderr".into())
         .spawn(move || {
             for line in receive {
                 let result = writeln!(io::stderr().lock(), "{}", line.text);
@@ -27,7 +28,7 @@ pub fn install() -> io::Result<()> {
             }
         })?;
     let _ = OUTPUT.set(send);
-    mcpfs_vfs::set_diagnostic_sink(report);
+    oxmcp_vfs::set_diagnostic_sink(report);
     Ok(())
 }
 

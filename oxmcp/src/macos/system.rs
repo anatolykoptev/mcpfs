@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -57,7 +58,7 @@ fn uid() -> u32 {
 }
 
 fn runtime_prefix(pid: u32) -> String {
-    format!("mcpmount-{pid}.")
+    format!("oxmcp-{pid}.")
 }
 
 fn runtime_template(base: &Path, prefix: &str) -> Result<(PathBuf, usize)> {
@@ -218,7 +219,7 @@ pub async fn unmount_pid(pid: u32) -> Result<()> {
             return Ok(());
         }
     }
-    bail!("no mcpmount listening for PID {pid}");
+    bail!("no oxmcp listening for PID {pid}");
 }
 
 type Fsid = libc::fsid_t;
@@ -552,7 +553,7 @@ impl MountSource {
             name: format!("<{path}>:/"),
             options: format!("{MOUNT_OPTIONS},port={path},mountport={path}"),
             funmount: descriptor_unmount()
-                .context("mcpmount requires macOS 26 or later (funmount is unavailable)")?,
+                .context("oxmcp requires macOS 26 or later (funmount is unavailable)")?,
         })
     }
 

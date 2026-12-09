@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -10,5 +11,5 @@ fn main() {
         _ => panic!("unsupported WinFsp architecture: {target}"),
     };
     println!("cargo:rustc-link-lib=dylib=delayimp");
-    println!("cargo:rustc-link-arg-bin=mcpmount=/DELAYLOAD:winfsp-{arch}.dll");
+    println!("cargo:rustc-link-arg-bin=oxmcp=/DELAYLOAD:winfsp-{arch}.dll");
 }

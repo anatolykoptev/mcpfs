@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 mod calls;
 mod ids;
 mod nfs;
@@ -10,8 +11,8 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use mcpfs_vfs::{MountOptions, OpenLimits, Vfs, parse_mount};
 use nfs3_server::stream::NfsStreamServer;
+use oxmcp_vfs::{MountOptions, OpenLimits, Vfs, parse_mount};
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
@@ -20,17 +21,17 @@ use self::nfs::{Adapter, NfsAdapter};
 use self::system::{MountSource, Mountpoint, RuntimeDir, Signals};
 
 const SYNOPSIS: &str = "\
-mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] URI MOUNTPOINT [--resource URI]... [--bearer-token-file PATH | --bearer-token-command PROGRAM] [TOOL FILTERS]
-mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] stdio:// MOUNTPOINT [OPTIONS] [TOOL FILTERS] -- PROGRAM [ARGS...]
-mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-file PATH | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--server NAME URI ...]...
-mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] MOUNTPOINT --server NAME stdio:// [OPTIONS] [TOOL FILTERS] --command PROGRAM [ARGS...]
-mcpmount unmount PID
+oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] URI MOUNTPOINT [--resource URI]... [--bearer-token-file PATH | --bearer-token-command PROGRAM] [TOOL FILTERS]
+oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] stdio:// MOUNTPOINT [OPTIONS] [TOOL FILTERS] -- PROGRAM [ARGS...]
+oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-file PATH | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--server NAME URI ...]...
+oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] MOUNTPOINT --server NAME stdio:// [OPTIONS] [TOOL FILTERS] --command PROGRAM [ARGS...]
+oxmcp unmount PID
 
 MOUNTPOINT is an empty directory owned by the current user or a new directory inside an existing directory.
 The mount runs in the foreground. Press Ctrl+C, use unmount PID, or run umount MOUNTPOINT to stop it.";
 
 fn usage() -> String {
-    format!("{SYNOPSIS}\n{}", mcpfs_vfs::MOUNT_OPTIONS_HELP)
+    format!("{SYNOPSIS}\n{}", oxmcp_vfs::MOUNT_OPTIONS_HELP)
 }
 
 pub fn run() -> Result<()> {
@@ -43,11 +44,11 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
     if matches!(args.as_slice(), [op, flag] if op == "unmount" && help(flag)) {
-        writeln!(io::stdout().lock(), "mcpmount unmount PID")?;
+        writeln!(io::stdout().lock(), "oxmcp unmount PID")?;
         return Ok(());
     }
 
-    mcpfs_vfs::set_diagnostic_sink(report);
+    oxmcp_vfs::set_diagnostic_sink(report);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -77,7 +78,7 @@ async fn mount(args: &[OsString]) -> Result<()> {
     let mut signals = Signals::install().context("installing signal handlers")?;
     let helper = std::env::current_exe()?
         .canonicalize()?
-        .with_file_name("mcpfs");
+        .with_file_name("oxmcp-tool");
     let metadata = helper
         .metadata()
         .with_context(|| format!("locating {}", helper.display()))?;
@@ -234,10 +235,10 @@ async fn serve(
             };
             if last_error.is_none() {
                 if listener_exited {
-                    report(format_args!("{error:#}; mcpmount will retry unmounting"));
+                    report(format_args!("{error:#}; oxmcp will retry unmounting"));
                 } else {
                     report(format_args!(
-                        "{error:#}; the NFS server keeps running and mcpmount will retry unmounting"
+                        "{error:#}; the NFS server keeps running and oxmcp will retry unmounting"
                     ));
                 }
             }

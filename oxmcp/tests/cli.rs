@@ -1,8 +1,9 @@
+// Modified in OxMCP.
 use std::process::Command;
 
 #[test]
 fn version_flag_prints_the_package_version() {
-    let output = Command::new(env!("CARGO_BIN_EXE_mcpmount"))
+    let output = Command::new(env!("CARGO_BIN_EXE_oxmcp"))
         .arg("--version")
         .output()
         .unwrap();
@@ -18,7 +19,7 @@ fn version_flag_prints_the_package_version() {
 #[cfg(target_os = "linux")]
 fn mount_help_exits_successfully() {
     for flag in ["--help", "-h"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_mcpmount"))
+        let output = Command::new(env!("CARGO_BIN_EXE_oxmcp"))
             .args(["mount", flag])
             .output()
             .unwrap();
@@ -26,7 +27,7 @@ fn mount_help_exits_successfully() {
         assert!(output.stderr.is_empty());
         assert!(
             String::from_utf8(output.stdout).unwrap().starts_with(
-                "mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT"
+                "oxmcp mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT"
             )
         );
     }

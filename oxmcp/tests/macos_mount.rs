@@ -1,3 +1,4 @@
+// Modified in OxMCP.
 #![cfg(target_os = "macos")]
 
 use std::fs::{self, File};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-const ADAPTER: &str = env!("CARGO_BIN_EXE_mcpmount");
+const ADAPTER: &str = env!("CARGO_BIN_EXE_oxmcp");
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn build_helper() -> Result<()> {
@@ -22,7 +23,7 @@ fn build_helper() -> Result<()> {
         "build",
         "--locked",
         "-p",
-        "mcpfs",
+        "oxmcp-tool",
         "--message-format=json-render-diagnostics",
     ]);
     if !cfg!(debug_assertions) {
@@ -32,10 +33,10 @@ fn build_helper() -> Result<()> {
     let built = stdout(&output)?
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|message| message["target"]["name"] == "mcpfs")
+        .filter(|message| message["target"]["name"] == "oxmcp-tool")
         .find_map(|message| message["executable"].as_str().map(PathBuf::from))
-        .context("cargo reported no mcpfs executable")?;
-    let helper = Path::new(ADAPTER).with_file_name("mcpfs");
+        .context("cargo reported no oxmcp-tool executable")?;
+    let helper = Path::new(ADAPTER).with_file_name("oxmcp-tool");
     if built.canonicalize()? != helper.canonicalize().unwrap_or_else(|_| helper.clone()) {
         let temp = tempfile::NamedTempFile::new_in(helper.parent().unwrap())?;
         fs::copy(built, temp.path())?;
@@ -193,7 +194,7 @@ impl RunningMount {
     }
 
     fn runtime_dirs(&self) -> Result<Vec<PathBuf>> {
-        let prefix = format!("mcpmount-{}.", self.child.id());
+        let prefix = format!("oxmcp-{}.", self.child.id());
         Ok(fs::read_dir(&self.runtime_base)?
             .filter_map(|entry| {
                 entry

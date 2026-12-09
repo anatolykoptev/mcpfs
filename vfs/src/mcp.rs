@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
@@ -365,7 +366,10 @@ pub(crate) async fn connect(
             cmd
         };
         // A sibling's startup failure can drop the handshake future.
-        cmd.env_remove("MCPFS_BEARER_TOKEN").kill_on_drop(true);
+        cmd.kill_on_drop(true);
+        for name in crate::session::HIDDEN_TOKEN_ENVS {
+            cmd.env_remove(name);
+        }
         for name in token_envs {
             cmd.env_remove(name);
         }
@@ -1799,7 +1803,7 @@ mod tests {
         ];
         let (_, servers, _) = crate::parse_mount(&args).unwrap();
         let (vfs, sessions) =
-            crate::Vfs::connect(servers, crate::MountOptions::posix("mcpfs"), None)
+            crate::Vfs::connect(servers, crate::MountOptions::posix("oxmcp-tool"), None)
                 .await
                 .unwrap();
         let tools = vfs.lookup(ROOT, "tools".as_ref()).unwrap().ino;
@@ -1948,7 +1952,7 @@ if mode >= 3:
         args.push(call_log.clone().into());
         let (_, servers, _) = crate::parse_mount(&args).unwrap();
         let (vfs, sessions) =
-            crate::Vfs::connect(servers, crate::MountOptions::posix("mcpfs"), None)
+            crate::Vfs::connect(servers, crate::MountOptions::posix("oxmcp-tool"), None)
                 .await
                 .unwrap();
         let server = vfs.lookup(ROOT, "fixture".as_ref()).unwrap().ino;
@@ -2032,7 +2036,7 @@ if mode >= 3:
                 service.peer(),
                 &[],
                 &ToolFilter::default(),
-                &crate::ToolForm::bash("mcpfs"),
+                &crate::ToolForm::bash("oxmcp-tool"),
                 Paths::default(),
             )
             .await
@@ -2063,7 +2067,7 @@ if mode >= 3:
             service.peer(),
             &[],
             &ToolFilter::default(),
-            &crate::ToolForm::bash("mcpfs"),
+            &crate::ToolForm::bash("oxmcp-tool"),
             Paths::default(),
         )
         .await
@@ -2076,7 +2080,7 @@ if mode >= 3:
     async fn catalog_filters_tools_by_advertised_name_and_read_only_hint() {
         let command = server_command("--modern");
         let service = connect("stdio://", &command, None, &[]).await.unwrap();
-        let form = crate::ToolForm::bash("mcpfs");
+        let form = crate::ToolForm::bash("oxmcp-tool");
         for (allow, deny, read_only, expected) in [
             (
                 &["bad/*", "look??"][..],
@@ -2141,7 +2145,7 @@ if mode >= 3:
             client,
             &[],
             &ToolFilter::default(),
-            &crate::ToolForm::bash("mcpfs"),
+            &crate::ToolForm::bash("oxmcp-tool"),
             Paths::default(),
         )
         .await
@@ -2450,7 +2454,7 @@ if mode >= 3:
             let (_server, _lines, endpoint) = http_fixture(&["--stall-post"]).await;
             let args = [OsString::from(endpoint), OsString::from("unused-mount")];
             let (_, servers, _) = crate::parse_mount(&args).unwrap();
-            let mut options = crate::MountOptions::posix("mcpfs");
+            let mut options = crate::MountOptions::posix("oxmcp-tool");
             options.request_timeout = Duration::from_millis(250);
             let (vfs, sessions) = crate::Vfs::connect(servers, options, None).await.unwrap();
             let tools = vfs.lookup(ROOT, OsStr::new("tools")).unwrap().ino;
@@ -2506,7 +2510,7 @@ if mode >= 3:
             args.extend(server_command("--slow-requests"));
         }
         let (_, servers, default) = parse_mount(&args).unwrap();
-        let mut options = MountOptions::posix("mcpfs");
+        let mut options = MountOptions::posix("oxmcp-tool");
         options.request_timeout = default;
         let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
         let lookup = |components: &[&str]| {
@@ -2557,7 +2561,7 @@ if mode >= 3:
         let args = [OsString::from(endpoint), OsString::from("unused-mount")];
         let (_, servers, _) = crate::parse_mount(&args).unwrap();
         let (vfs, sessions) =
-            crate::Vfs::connect(servers, crate::MountOptions::posix("mcpfs"), None)
+            crate::Vfs::connect(servers, crate::MountOptions::posix("oxmcp-tool"), None)
                 .await
                 .unwrap();
         let lookup = |components: &[&str]| {
@@ -2694,7 +2698,7 @@ if mode >= 3:
                     service.peer(),
                     &extra,
                     &ToolFilter::default(),
-                    &crate::ToolForm::bash("mcpfs"),
+                    &crate::ToolForm::bash("oxmcp-tool"),
                     Paths::default(),
                 )
                 .await
@@ -2863,7 +2867,7 @@ if mode >= 3:
                     service.peer(),
                     &[],
                     &ToolFilter::default(),
-                    &crate::ToolForm::bash("mcpfs"),
+                    &crate::ToolForm::bash("oxmcp-tool"),
                     Paths::default(),
                 )
                 .await

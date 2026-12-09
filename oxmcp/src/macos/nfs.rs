@@ -1,9 +1,8 @@
+// Modified in OxMCP.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use mcpfs_ioctl::lookup::{Command, DIRECTORY, OpenName};
-use mcpfs_vfs::{Attr, FileKind, FsError, InodeKind, Vfs};
 use nfs3_server::nfs3_types::nfs3::nfsstat3::*;
 use nfs3_server::nfs3_types::nfs3::{
     FSF3_HOMOGENEOUS, FSINFO3resok, fattr3, filename3, ftype3, nfspath3, nfsstat3, nfstime3,
@@ -15,6 +14,8 @@ use nfs3_server::tcp::{after_jukebox_reply, after_reply};
 use nfs3_server::vfs::{
     DirEntryPlus, FileHandleU64, NextResult, NfsReadFileSystem, ReadDirPlusIterator, ReadResult,
 };
+use oxmcp_ioctl::lookup::{Command, DIRECTORY, OpenName};
+use oxmcp_vfs::{Attr, FileKind, FsError, InodeKind, Vfs};
 use tokio::sync::{Notify, Semaphore, TryAcquireError, watch};
 
 use super::calls::{ACK_ID, Calls, DIRECTORY_ID};
@@ -796,8 +797,8 @@ mod tests {
         .map(std::ffi::OsString::from)
         .to_vec();
         args.push(fixture.into());
-        let (_, servers, timeout) = mcpfs_vfs::parse_mount(&args).unwrap();
-        let mut options = mcpfs_vfs::MountOptions::posix("mcpfs");
+        let (_, servers, timeout) = oxmcp_vfs::parse_mount(&args).unwrap();
+        let mut options = oxmcp_vfs::MountOptions::posix("oxmcp-tool");
         options.request_timeout = timeout;
         let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
         let adapter = Adapter::new(vfs).unwrap();

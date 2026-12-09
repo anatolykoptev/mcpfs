@@ -1,6 +1,7 @@
+// Modified in OxMCP.
 use std::ffi::{OsStr, OsString};
 
-use mcpfs_vfs::{Descriptor, InodeKind, MountOptions, ROOT, ToolStatus, parse_mount};
+use oxmcp_vfs::{Descriptor, InodeKind, MountOptions, ROOT, ToolStatus, parse_mount};
 
 use super::*;
 use crate::protocol::payload;

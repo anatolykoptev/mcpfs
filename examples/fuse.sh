@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Modified in mcpmount, a project based on openai/mcpfs.
+# Modified in OxMCP.
 
 # shellcheck source=examples/build.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/build.sh"
@@ -22,7 +23,7 @@ run_fuse_demo() (
         printf 'This demo needs read and write access to /dev/fuse.\n' >&2
         return 1
     fi
-    driver=$(build_demo_binary mcpmount)
+    driver=$(build_demo_binary oxmcp)
     work=$(mktemp -d)
     mount=$work/mcp
     mkdir "$mount"

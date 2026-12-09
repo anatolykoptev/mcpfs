@@ -1,6 +1,7 @@
 # Modified in mcpmount, a project based on openai/mcpfs.
+# Modified in OxMCP.
 [workspace]
-members = ["ioctl", "mcpmount", "vfs", "virtiofs"]
+members = ["ioctl", "oxmcp", "vfs", "virtiofs"]
 exclude = ["third_party/nfs3_server"]
 resolver = "3"
 
@@ -27,7 +28,7 @@ url = "2"
 windows-sys = "0.61.2"
 
 [package]
-name = "mcpfs"
+name = "oxmcp-tool"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -36,8 +37,8 @@ description = "Common command helpers for MCP filesystems"
 
 [dependencies]
 anyhow.workspace = true
-mcpfs-ioctl = { path = "ioctl" }
-mcpfs-vfs = { path = "vfs" }
+oxmcp-ioctl = { path = "ioctl" }
+oxmcp-vfs = { path = "vfs" }
 
 [target.'cfg(windows)'.dependencies]
 serde_json.workspace = true

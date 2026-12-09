@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 mod windows_names;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1057,7 +1058,7 @@ mod tests {
             add_resource(&mut paths, &uri, Entry::resource(&uri, &desc)).unwrap();
         }
         let mut tree = Tree::build(paths).unwrap();
-        tree.finish(&ToolForm::bash("mcpfs")).unwrap();
+        tree.finish(&ToolForm::bash("oxmcp-tool")).unwrap();
     }
 
     #[test]
@@ -1131,7 +1132,7 @@ mod tests {
     fn generated_tool_and_search_script_draw_from_the_catalog_budget() {
         let mut paths = Paths::default();
         let budget = paths.bytes.clone();
-        let helper = Path::new("mcpfs");
+        let helper = Path::new("oxmcp-tool");
         let interpreter = Path::new("/nix/store/example-bash/bin/bash");
         let name = "lookup";
         let desc = json!({"inputSchema": {"type": "object"}, "description": "Find a record"});
@@ -1219,7 +1220,7 @@ mod tests {
             tree.node(dir2).unwrap().parent
         );
 
-        tree.finish(&ToolForm::bash("mcpfs")).unwrap();
+        tree.finish(&ToolForm::bash("oxmcp-tool")).unwrap();
         let Kind::Search(index) = &tree.node(inode_at(&tree, "search")).unwrap().entry.kind else {
             unreachable!()
         };
@@ -1291,7 +1292,7 @@ mod tests {
             trees.push((name.into(), Tree::build(paths).unwrap()));
         }
         let mut tree = Tree::merge(trees).unwrap();
-        tree.finish(&ToolForm::bash("mcpfs")).unwrap();
+        tree.finish(&ToolForm::bash("oxmcp-tool")).unwrap();
         let occurrences = 1 + tree
             .nodes
             .iter()

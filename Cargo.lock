@@ -833,95 +833,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "mcpfs"
-version = "0.3.2"
-dependencies = [
- "anyhow",
- "mcpfs-ioctl",
- "mcpfs-vfs",
- "serde_json",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "mcpfs-ioctl"
-version = "0.3.2"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "libc",
- "mcpfs-vfs",
- "nix 0.29.0",
- "serde_json",
- "tokio",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "mcpfs-vfs"
-version = "0.3.2"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "futures",
- "libc",
- "nix 0.29.0",
- "percent-encoding",
- "reqwest",
- "rmcp",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sse-stream",
- "tempfile",
- "tokio",
- "tokio-util",
- "url",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
-name = "mcpfs-virtiofs"
-version = "0.3.2"
-dependencies = [
- "anyhow",
- "fuse-backend-rs",
- "libc",
- "mcpfs-ioctl",
- "mcpfs-vfs",
- "signal-hook-registry",
- "tempfile",
- "tokio",
- "vhost",
- "vhost-user-backend",
- "virtio-bindings",
- "virtio-queue",
- "vm-memory",
- "vmm-sys-util",
-]
-
-[[package]]
-name = "mcpmount"
-version = "0.3.2"
-dependencies = [
- "anyhow",
- "fuser",
- "libc",
- "mcpfs",
- "mcpfs-ioctl",
- "mcpfs-vfs",
- "nfs3_server",
- "nix 0.29.0",
- "serde_json",
- "tempfile",
- "tokio",
- "windows",
- "windows-sys 0.61.2",
- "winfsp",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1102,6 +1013,95 @@ dependencies = [
  "libc",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "oxmcp"
+version = "0.3.2"
+dependencies = [
+ "anyhow",
+ "fuser",
+ "libc",
+ "nfs3_server",
+ "nix 0.29.0",
+ "oxmcp-ioctl",
+ "oxmcp-tool",
+ "oxmcp-vfs",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows",
+ "windows-sys 0.61.2",
+ "winfsp",
+]
+
+[[package]]
+name = "oxmcp-ioctl"
+version = "0.3.2"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "libc",
+ "nix 0.29.0",
+ "oxmcp-vfs",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "oxmcp-tool"
+version = "0.3.2"
+dependencies = [
+ "anyhow",
+ "oxmcp-ioctl",
+ "oxmcp-vfs",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "oxmcp-vfs"
+version = "0.3.2"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures",
+ "libc",
+ "nix 0.29.0",
+ "percent-encoding",
+ "reqwest",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sse-stream",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "url",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "oxmcp-virtiofs"
+version = "0.3.2"
+dependencies = [
+ "anyhow",
+ "fuse-backend-rs",
+ "libc",
+ "oxmcp-ioctl",
+ "oxmcp-vfs",
+ "signal-hook-registry",
+ "tempfile",
+ "tokio",
+ "vhost",
+ "vhost-user-backend",
+ "virtio-bindings",
+ "virtio-queue",
+ "vm-memory",
+ "vmm-sys-util",
 ]
 
 [[package]]

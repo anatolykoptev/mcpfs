@@ -1,33 +1,33 @@
-# mcpmount on Windows
+# oxmcp on Windows
 
-mcpmount adds a native Windows adapter built on [WinFsp](https://github.com/winfsp/winfsp) (Windows File System Proxy, Copyright (C) Bill Zissimopoulos) to the openai/mcpfs code. The Linux adapters (FUSE and virtio-fs) use the upstream layout, scripts and ioctl ABI.
+OxMCP's native Windows adapter, which comes from mcpmount, is built on [WinFsp](https://github.com/winfsp/winfsp) (Windows File System Proxy, Copyright (C) Bill Zissimopoulos) and added to the openai/mcpfs code. The Linux adapters (FUSE and virtio-fs) use the upstream layout, scripts and ioctl ABI.
 
 ## Pieces
 
 | Piece | Linux | Windows |
 | --- | --- | --- |
-| Filesystem adapter | `mcpmount`, `mcpfs-virtiofs` | `mcpmount` (crate `mcpmount/`) |
+| Filesystem adapter | `oxmcp`, `oxmcp-virtiofs` | `oxmcp` (crate `oxmcp/`) |
 | Tool file | Bash script that calls the helper | `tools\<name>.exe`: a link to the installed shim under each published name |
 | Tool invocation | `ioctl` APPEND / RUN / NEXT on the opened script | `DeviceIoControl` DESCRIBE / APPEND / RUN / WAIT / NEXT on the opened link |
-| Helper / shim | `mcpfs` helper, or the adapter binary itself | `mcpfs.exe` (root crate), located next to `mcpmount.exe` |
+| Helper / shim | `oxmcp-tool` helper, or the adapter binary itself | `oxmcp-tool.exe` (root crate), located next to `oxmcp.exe` |
 | Names | POSIX naming | POSIX naming plus Windows escaping |
 
-The platform-independent core (`mcpfs-vfs`: MCP sessions, discovery, catalog, caches, search index, tool result selection) is shared.
+The platform-independent core (`oxmcp-vfs`: MCP sessions, discovery, catalog, caches, search index, tool result selection) is shared.
 
 ## Mounting
 
 ```powershell
-mcpmount mount https://developers.openai.com/mcp M:
-mcpmount mount M: --server docs https://developers.openai.com/mcp --server local stdio:// --command python server.py
+oxmcp mount https://developers.openai.com/mcp M:
+oxmcp mount M: --server docs https://developers.openai.com/mcp --server local stdio:// --command python server.py
 ```
 
-- The examples assume the directory with `mcpmount.exe` is on `PATH`. From that directory, PowerShell runs it as `.\mcpmount.exe`. Keep `mcpfs.exe` next to `mcpmount.exe`.
+- The examples assume the directory with `oxmcp.exe` is on `PATH`. From that directory, PowerShell runs it as `.\oxmcp.exe`. Keep `oxmcp-tool.exe` next to `oxmcp.exe`.
 - The mountpoint is a free drive letter (`M:`) or a directory path on a local NTFS volume that does not exist yet and whose parent exists. WinFsp creates and removes the directory.
-- The mount is read-only and runs in the foreground. Ctrl+C, closing the console, or running `mcpmount unmount PID` in the same Windows session requests an orderly unmount. The stop pipe accepts requests from the mounting user. The client retries a busy or disconnected pipe within a two-second deadline and verifies the server PID on each connection. Shutdown cancels discovery or running calls, allows up to one second for tool handles to close, and closes MCP sessions. The adapter queues its readiness message and PID for stderr. A reported write failure triggers cleanup. An unread stderr pipe can delay or drop diagnostics while filesystem operations and shutdown continue. WinFsp removes the volume if the daemon is forcibly terminated.
+- The mount is read-only and runs in the foreground. Ctrl+C, closing the console, or running `oxmcp unmount PID` in the same Windows session requests an orderly unmount. The stop pipe accepts requests from the mounting user. The client retries a busy or disconnected pipe within a two-second deadline and verifies the server PID on each connection. Shutdown cancels discovery or running calls, allows up to one second for tool handles to close, and closes MCP sessions. The adapter queues its readiness message and PID for stderr. A reported write failure triggers cleanup. An unread stderr pipe can delay or drop diagnostics while filesystem operations and shutdown continue. WinFsp removes the volume if the daemon is forcibly terminated.
 - Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`. `--request-timeout SECONDS` sets the default timeout for `resources/read` and `tools/call` (5 seconds). Put it directly after `mount` in either form, after the mountpoint in the single-server form, or between the mountpoint and the first `--server` in the named form. Within a named server's options, put the flag before `--command` to override the default for that server. A timeout result is returned at the deadline. If the client has already queued the request, it then tries to send a cancellation notification in the background for up to two seconds.
 - The security descriptor grants the mounting user read and execute access and SYSTEM read access. An OWNER RIGHTS entry keeps opens with `MAXIMUM_ALLOWED` read-only.
 - Stdio servers are resolved on Windows through `PATH` and `PATHEXT`, so `npx`, `uvx` and other `.cmd` launchers work. `PATHEXT` also applies to an explicit path without an extension. Batch launcher paths preserve literal percent signs. Child processes start without a console window and run in a kill-on-close Job Object. Shutdown terminates the whole job if the stdio process takes more than three seconds to exit gracefully.
-- An HTTP server can use `--bearer-token-command PROGRAM` to refresh its bearer token. Put it after the URI and mountpoint, or in one named server's options. The program takes no arguments or stdin and prints a token or `{"token":"…","expires_in":SECONDS}`. Credential helpers use the same executable resolution as stdio and run without a console window. Resolution counts toward the ten-second deadline. Helpers do not inherit `MCPFS_BEARER_TOKEN` or any variables named by `--bearer-token-env` for the mount. Closing their Job Object stops remaining child processes on exit, timeout or cancellation. The mount reads up to 64 KiB of stdout and discards stderr so credentials written there stay out of diagnostics.
+- An HTTP server can use `--bearer-token-command PROGRAM` to refresh its bearer token. Put it after the URI and mountpoint, or in one named server's options. The program takes no arguments or stdin and prints a token or `{"token":"…","expires_in":SECONDS}`. Credential helpers use the same executable resolution as stdio and run without a console window. Resolution counts toward the ten-second deadline. Helpers do not inherit `OXMCP_BEARER_TOKEN`, `MCPFS_BEARER_TOKEN` or any variables named by `--bearer-token-env` for the mount. Closing their Job Object stops remaining child processes on exit, timeout or cancellation. The mount reads up to 64 KiB of stdout and discards stderr so credentials written there stay out of diagnostics.
 - Streamable HTTP accepts the JSON and SSE media types case-insensitively, with parameters allowed. The mount uses at least one second for server-specified SSE reconnect delays. If an SSE reconnect still receives HTTP 401 after the credential helper refreshes the token and retries the GET, the mount continues reconnecting with backoff. An HTTP 404 on an SSE GET with a session ID ends recovery of that stream. Mounts leave automatic creation of replacement HTTP sessions disabled to avoid replaying tool calls.
 - Put `--policy-command PROGRAM` after `mount` and before the URI or mountpoint to check every tool call. The same process handling applies. The policy reads one JSON document on stdin, bounded to 8 MiB including the call metadata. The complete write and a successful exit must finish within five seconds by default. Add `--policy-timeout SECONDS` with the policy command to change the limit. Fractional seconds are allowed up to 300. On a nonzero exit the first line of stdout can explain the denial. The mounting process's bearer-token variables are removed from the policy environment.
 - Put `--allow-tool PATTERN`, `--deny-tool PATTERN` and `--read-only-tools` after the mountpoint and before `--`, or after a named server's URI and before `--command`.
@@ -49,7 +49,7 @@ The layout matches Linux: `search`, `tools\`, `resources\`, `skills\`, per-serve
 
 - Directories have the `DIRECTORY` attribute. Files have `READONLY`. `IndexNumber` is the VFS inode. Mutation callbacks return `STATUS_MEDIA_WRITE_PROTECTED`. Windows can reject requests earlier through the volume ACL.
 - Opening a resource or skill file for data access (`FILE_READ_DATA`, `FILE_EXECUTE`) fetches its bytes and learns the size before returning. Each data handle reads its own snapshot. Metadata opens report the listed or last observed size. Resource and skill files carry `OFFLINE` and `RECALL_ON_DATA_ACCESS` so Git Bash metadata commands can skip reading them to guess file types.
-- Tool and search entries are read-only reparse links. For a UNC installation, the display target uses `\\server\share\…`. Windows maps the installed `mcpfs.exe` from its disk, so the shim can report a failed call after the MCPFS volume disappears. The shim suppresses Windows hard-error and crash dialogs.
+- Tool and search entries are read-only reparse links. For a UNC installation, the display target uses `\\server\share\…`. Windows maps the installed `oxmcp-tool.exe` from its disk, so the shim can report a failed call after the OxMCP volume disappears. The shim suppresses Windows hard-error and crash dialogs.
 - File-info caching is off (`FileInfoTimeout = 0`), so sizes learned on open are visible immediately. WinFsp also disables ordinary Windows file-data caching for the whole volume when this timeout is zero.
 - Blocking resource opens and `WAIT` each have six slots on a 16-thread dispatcher, leaving threads for listings and metadata. A resource open that finds all its slots busy returns `STATUS_DEVICE_BUSY`. The mount allows 8192 open data handles, 256 MiB of resource snapshots, and 64 MiB of buffered tool arguments and results in total.
 
@@ -74,7 +74,7 @@ The shim opens the published path with `GENERIC_READ` and `FILE_FLAG_OPEN_REPARS
 
 ## Shim behaviour
 
-`mcpfs.exe` running under any tool name follows the Linux tool script. `--help` prints the help text. `--name VALUE` and `--name=VALUE` are typed by the descriptor table, and boolean flags may omit the value. `--pretty[=true|false]` and `--` work as on Linux, and one positional JSON object or JSON on stdin is accepted. When stdin is a console and the descriptor says `-`, the shim prompts for a JSON object and uses Ctrl-Z followed by Enter on a native console, or Ctrl-D on a Unix-style terminal. Output formatting and exit codes are the Linux helper's, via the shared `write_result`. Under `search.exe` it runs the Linux search command over the descriptor's index. A native console receives UTF-16 output through `WriteConsoleW` with its existing code page. Redirected output contains raw UTF-8 bytes.
+`oxmcp-tool.exe` running under any tool name follows the Linux tool script. `--help` prints the help text. `--name VALUE` and `--name=VALUE` are typed by the descriptor table, and boolean flags may omit the value. `--pretty[=true|false]` and `--` work as on Linux, and one positional JSON object or JSON on stdin is accepted. When stdin is a console and the descriptor says `-`, the shim prompts for a JSON object and uses Ctrl-Z followed by Enter on a native console, or Ctrl-D on a Unix-style terminal. Output formatting and exit codes are the Linux helper's, via the shared `write_result`. Under `search.exe` it runs the Linux search command over the descriptor's index. A native console receives UTF-16 output through `WriteConsoleW` with its existing code page. Redirected output contains raw UTF-8 bytes.
 
 A successful tool result with no content or structured value prints `[]`. This includes replies with only `_meta`.
 
@@ -82,23 +82,23 @@ With the test server, use `.\tools\do_stuff.exe '{"foo":17}'` in PowerShell 7.3 
 
 ## Build and test
 
-The build requires Rust stable with the MSVC toolchain, Visual Studio C++ build tools, and LLVM (`LIBCLANG_PATH`, for `winfsp-sys` bindgen). Mounting and the live tests also need the WinFsp 2.x runtime. The Rust bindings supply the headers and import library. The adapter loads the runtime from the Windows installation, so WinFsp does not have to be on `PATH`. The live tests use Python 3.11 through the `py` launcher, Git for Windows in `C:\Program Files\Git` and a free drive letter from `M:` to `Z:`. Before the first mount they build `mcpfs.exe` and put it next to the adapter.
+The build requires Rust stable with the MSVC toolchain, Visual Studio C++ build tools, and LLVM (`LIBCLANG_PATH`, for `winfsp-sys` bindgen). Mounting and the live tests also need the WinFsp 2.x runtime. The Rust bindings supply the headers and import library. The adapter loads the runtime from the Windows installation, so WinFsp does not have to be on `PATH`. The live tests use Python 3.11 through the `py` launcher, Git for Windows in `C:\Program Files\Git` and a free drive letter from `M:` to `Z:`. Before the first mount they build `oxmcp-tool.exe` and put it next to the adapter.
 
 ```powershell
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
-cargo build --locked --release -p mcpmount -p mcpfs
+cargo build --locked --release -p oxmcp -p oxmcp-tool
 cargo test --workspace --locked
-cargo test -p mcpmount --test windows_mount -- --ignored   # live WinFsp mount
+cargo test -p oxmcp --test windows_mount -- --ignored   # live WinFsp mount
 ```
 
 On Windows the FUSE and virtio-fs binaries compile to stubs that print an error. The WinFsp binary is a stub on other platforms. Run the upstream test suite on Linux.
 
 ## Release build
 
-`scripts/release-windows VERSION COMMIT OUTDIR` builds a release in Git Bash. It needs the build requirements above and Python 3 (`PYTHON`, default `python`). It exports the commit, vendors every Rust dependency with `cargo vendor --locked --versioned-dirs vendor`, writes `THIRD-PARTY-NOTICES.txt` with `scripts/third_party_notices.py` and packs that tree as `mcpmount-VERSION-source.zip`. It then builds the executables offline from the same tree.
+`scripts/release-windows VERSION COMMIT OUTDIR` builds a release in Git Bash. It needs the build requirements above and Python 3 (`PYTHON`, default `python`). It exports the commit, vendors every Rust dependency with `cargo vendor --locked --versioned-dirs vendor`, writes `THIRD-PARTY-NOTICES.txt` with `scripts/third_party_notices.py` and packs that tree as `oxmcp-VERSION-source.zip`. It then builds the executables offline from the same tree.
 
 ```powershell
-cargo build --frozen --release --target x86_64-pc-windows-msvc -p mcpmount -p mcpfs
+cargo build --frozen --release --target x86_64-pc-windows-msvc -p oxmcp -p oxmcp-tool
 ```
 
 The build uses these Rust flags: `-C target-feature=+crt-static` links the C runtime statically, `--remap-path-prefix=BUILD_DIR=/build` keeps the build directory out of panic locations, and `-C link-arg=/PDBALTPATH:%_PDB%` records only the PDB file name. The script stops if an executable still contains the build directory or the user profile path in Windows, mixed or POSIX form, as UTF-8 or UTF-16. The Windows zip contains both executables, `LICENSE`, `LICENSE-GPL-3.0.txt`, `NOTICE`, `README.md`, this design note and `THIRD-PARTY-NOTICES.txt`. Each zip gets a SHA-256 file. It stops if `OUTDIR` already holds one of these files, and moves them there only after every step has succeeded.

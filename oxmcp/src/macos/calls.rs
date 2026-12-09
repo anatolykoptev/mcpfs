@@ -1,14 +1,15 @@
+// Modified in OxMCP.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use mcpfs_ioctl::lookup::{
+use nfs3_server::nfs3_types::nfs3::nfsstat3::{self, *};
+use oxmcp_ioctl::lookup::{
     Arguments, BUFFER_LIMIT, Call, Command, OpenName, OutputBuffer, Packet, ParsedArguments,
     WAIT_HOLD,
 };
-use mcpfs_ioctl::{ByteBudget, ProtocolError};
-use mcpfs_vfs::Vfs;
-use nfs3_server::nfs3_types::nfs3::nfsstat3::{self, *};
+use oxmcp_ioctl::{ByteBudget, ProtocolError};
+use oxmcp_vfs::Vfs;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub const DIRECTORY_ID: u64 = 1 << 62;
@@ -318,7 +319,7 @@ fn protocol_error(error: ProtocolError) -> nfsstat3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mcpfs_ioctl::lookup::IDLE_LEASE;
+    use oxmcp_ioctl::lookup::IDLE_LEASE;
 
     #[test]
     fn close_acknowledges_only_issued_session_ids() {

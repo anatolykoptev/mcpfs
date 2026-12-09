@@ -11,8 +11,8 @@ corresponding host decompressor.
 ```
 
 The demo uses `/boot/vmlinuz-$(uname -r)` by default. To boot a different
-installed kernel, set `MCPFS_DEMO_KERNEL_RELEASE` to its module release and
-`MCPFS_DEMO_KERNEL` to its image path. Set `MCPFS_DEMO_QEMU` to override the
+installed kernel, set `OXMCP_DEMO_KERNEL_RELEASE` to its module release and
+`OXMCP_DEMO_KERNEL` to its image path. Set `OXMCP_DEMO_QEMU` to override the
 `qemu-system-x86_64` executable.
 
 The launcher starts two bundled stdio MCP servers and builds a temporary
@@ -20,4 +20,4 @@ initramfs containing the guest helper. QEMU runs with software emulation and
 no guest network. The guest lists both server namespaces, searches the merged
 catalog, and invokes both copies of the shared `do_stuff` tool and the unique
 `beta_only` tool. The guest unmounts and powers off after printing
-`MCPFS_DEMO_PASSED`.
+`OXMCP_DEMO_PASSED`.

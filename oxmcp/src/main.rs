@@ -1,4 +1,5 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
+// Modified in OxMCP.
 #[cfg(windows)]
 mod diagnostics;
 #[cfg(windows)]
@@ -39,7 +40,7 @@ fn mount() -> ExitCode {
     match mount::run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            diagnostics::report_at_exit(format_args!("mcpmount: {error:#}"));
+            diagnostics::report_at_exit(format_args!("oxmcp: {error:#}"));
             ExitCode::FAILURE
         }
     }
@@ -47,10 +48,10 @@ fn mount() -> ExitCode {
 
 #[cfg(target_os = "macos")]
 fn mount() -> ExitCode {
-    match mcpmount::run() {
+    match oxmcp::run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            mcpmount::report_at_exit(format_args!("mcpmount: {error:#}"));
+            oxmcp::report_at_exit(format_args!("oxmcp: {error:#}"));
             ExitCode::FAILURE
         }
     }
@@ -60,12 +61,12 @@ fn mount() -> ExitCode {
 fn mount() -> ExitCode {
     use std::io::Write;
 
-    match mcpmount::run() {
+    match oxmcp::run() {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             // As a tool helper, stderr may share a pipe with stdout that the reader has closed.
-            let _ = writeln!(std::io::stderr().lock(), "mcpmount: {error:#}");
+            let _ = writeln!(std::io::stderr().lock(), "oxmcp: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -73,6 +74,6 @@ fn mount() -> ExitCode {
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn mount() -> ExitCode {
-    eprintln!("mcpmount: supported on Linux, macOS and Windows");
+    eprintln!("oxmcp: supported on Linux, macOS and Windows");
     ExitCode::FAILURE
 }
