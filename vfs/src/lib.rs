@@ -861,3 +861,11 @@ mod tests {
         assert_eq!(handles.observed[&ino].size, 2);
     }
 }
+
+#[cfg(test)]
+mod preflight_red_probe {
+    #[test]
+    fn unused_binding() {
+        let unused = 1;
+    }
+}
