@@ -1,8 +1,10 @@
+# Modified in mcpmount, a project based on openai/mcpfs.
 """A deterministic MCP server for stdio, Streamable HTTP and mounted filesystem tests."""
 
 import base64
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -61,7 +63,9 @@ CAPS = {
     "tools": {},
     "extensions": {"io.modelcontextprotocol/skills": {"directoryRead": True}},
 }
-if "--tools-only" in sys.argv:
+if "--empty-skills-extension" in sys.argv:
+    CAPS["extensions"] = {"io.modelcontextprotocol/skills": {}}
+elif "--tools-only" in sys.argv:
     CAPS = {"tools": {}}
 elif "--resources-only" in sys.argv:
     CAPS = {"resources": {}}
@@ -135,6 +139,8 @@ def dispatch(method, params):
             uris.extend([WATCH_READY, WATCH_UPDATE, *WATCH_SCAN])
         if "--large-resource" in sys.argv:
             uris.append("foo://a/large")
+        if "--wide-directory" in sys.argv:
+            uris.extend(f"foo://wide/entry_{n:04d}_{'x' * 72}" for n in range(520))
         return {**CACHE, "resources": [resource(uri) for uri in uris]}
     if method == "skills/list":
         if params.get("cursor") is None:
@@ -142,7 +148,7 @@ def dispatch(method, params):
                 **CACHE,
                 **EXTENSION_META,
                 "skills": [skill(SKILL, [SKILL, "skill://org/demo/ref/a.txt"])],
-                "nextCursor": "s2",
+                "nextCursor": 2 if "--invalid-skills-cursor" in sys.argv else "s2",
             }
         assert params["cursor"] == "s2"
         dynamic = {
@@ -212,6 +218,8 @@ def dispatch(method, params):
         return result
     if method == "resources/read":
         uri = params["uri"]
+        if "--slow-requests" in sys.argv and uri == "cache://fixture/default":
+            time.sleep(0.6)
         if uri.startswith("cache://"):
             READS[uri] += 1
             count = str(READS[uri])
@@ -252,6 +260,8 @@ def dispatch(method, params):
         if name == "rpc_error":
             raise KeyError("tool rpc error")
         arguments = params["arguments"]
+        if "--slow-requests" in sys.argv and name == "do_stuff":
+            time.sleep(0.6)
         if name == "result_format":
             return {"resultType": "complete", **RESULTS[arguments["value"]]}
         text = f"{FIXTURE_NAME}:{name}" if FIXTURE_NAME else name
@@ -273,7 +283,22 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         """Keep expected requests out of the test output."""
 
+    def authorized(self):
+        if "--require-token-file" not in sys.argv:
+            return True
+        token = Path(sys.argv[sys.argv.index("--require-token-file") + 1]).read_text().strip()
+        if self.headers.get("Authorization") == f"Bearer {token}":
+            return True
+        if "--auth-log" in sys.argv:
+            with open(sys.argv[sys.argv.index("--auth-log") + 1], "a") as log:
+                print(self.command, file=log)
+        self.send_response(401)
+        self.end_headers()
+        return False
+
     def do_GET(self):
+        if not self.authorized():
+            return
         if self.path == "/mcp" and self.headers.get("Mcp-Session-Id") == "fixture":
             with self.replay_lock:
                 reply = self.replay.pop(self.headers.get("Last-Event-ID"), None)
@@ -287,11 +312,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         """Close the Streamable HTTP session."""
+        if not self.authorized():
+            return
         self.send_response(200)
         self.end_headers()
 
     def do_POST(self):
         """Require the negotiated session header on requests after initialization."""
+        if not self.authorized():
+            return
         if self.path != "/mcp":
             self.send_error(404)
             return
@@ -308,7 +337,9 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         params = req.get("params", {})
-        if "--stall-post" in sys.argv and method == "tools/call" and params["name"] == "do_stuff":
+        if (
+            "--stall-post" in sys.argv and method == "tools/call" and params["name"] == "do_stuff"
+        ) or ("--stall-resource-post" in sys.argv and method == "resources/read"):
             print("stalled", flush=True)
             threading.Event().wait(30)
             return
@@ -347,6 +378,10 @@ def serve_stdio():
     request_log = (
         Path(sys.argv[sys.argv.index("--request-log") + 1]) if "--request-log" in sys.argv else None
     )
+    startup = Path(sys.argv[sys.argv.index("--hold-discovery") + 1]) if "--hold-discovery" in sys.argv else None
+    exit_marker = Path(sys.argv[sys.argv.index("--exit-marker") + 1]) if "--exit-marker" in sys.argv else None
+    stalled = Path(sys.argv[sys.argv.index("--stall-on-call") + 1]) if "--stall-on-call" in sys.argv else None
+    flooded = Path(sys.argv[sys.argv.index("--flood-stderr") + 1]) if "--flood-stderr" in sys.argv else None
 
     def send(message):
         with reply_lock:
@@ -361,13 +396,25 @@ def serve_stdio():
             time.sleep(0.01)
         send(reply)
 
+    def flood_stderr():
+        flooded.touch()
+        sys.stderr.buffer.write(b"x" * (1024 * 1024))
+        sys.stderr.buffer.flush()
+
     for line in sys.stdin:
         request = json.loads(line)
         method = request["method"]
         if request_log:
             with request_log.open("a") as log:
                 print(method, file=log)
+        if startup and method == "tools/list":
+            startup.touch()
+            continue
         params = request.get("params", {})
+        if stalled and method == "tools/call":
+            stalled.write_text(str(os.getpid()))
+            while True:
+                time.sleep(20)
         if "id" not in request:
             if method == "notifications/cancelled":
                 subscriptions = {
@@ -427,6 +474,13 @@ def serve_stdio():
             threading.Thread(target=send_held, args=(reply,), daemon=True).start()
         else:
             send(reply)
+        if flooded and method == "tools/list" and params.get("cursor"):
+            threading.Thread(target=flood_stderr, daemon=True).start()
+        if method == "tools/list" and "--stop-reading" in sys.argv:
+            while True:
+                time.sleep(20)
+    if exit_marker:
+        exit_marker.touch()
 
 
 if __name__ == "__main__":

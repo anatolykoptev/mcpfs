@@ -1,6 +1,7 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,20 +9,21 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::token::TokenFile;
-use crate::{mcp, tree};
+use crate::tool_filter::ToolFilter;
+use crate::{DEFAULT_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, policy, tree};
 
-const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
+pub(crate) const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 
 pub struct Server {
     name: Option<String>,
     uri: String,
     resources: Vec<String>,
+    tool_filter: ToolFilter,
     token_env: Option<String>,
-    token_file: Option<TokenFile>,
-    tool_timeout: Duration,
-    exclude_tools: Vec<String>,
+    request_timeout: Option<Duration>,
+    token_command: Option<PathBuf>,
     command: Vec<OsString>,
+    policy_command: Option<(PathBuf, Duration)>,
 }
 
 impl Server {
@@ -29,7 +31,7 @@ impl Server {
         name: Option<String>,
         uri: &OsStr,
         mut options: &[OsString],
-        tool_timeout: Duration,
+        mount_timeout: &mut Option<Duration>,
     ) -> Result<Self> {
         let uri = uri.to_str().context("server URI must be UTF-8")?.into();
         let command_flag = if name.is_some() { "--command" } else { "--" };
@@ -37,17 +39,49 @@ impl Server {
             name,
             uri,
             resources: Vec::new(),
+            tool_filter: ToolFilter::default(),
             token_env: None,
-            token_file: None,
-            tool_timeout,
-            exclude_tools: Vec::new(),
+            request_timeout: None,
+            token_command: None,
             command: Vec::new(),
+            policy_command: None,
         };
         while !options.is_empty() {
             match options {
+                [flag, ..] if flag == "--request-timeout" => {
+                    let timeout = if server.name.is_some() {
+                        &mut server.request_timeout
+                    } else {
+                        &mut *mount_timeout
+                    };
+                    options = take_request_timeout(options, timeout)?;
+                }
                 [flag, value, tail @ ..] if flag == "--resource" => {
                     let resource = value.to_str().context("resource URI must be UTF-8")?;
                     server.resources.push(resource.into());
+                    options = tail;
+                }
+                [flag, ..] if flag == "--allow-tool" || flag == "--deny-tool" => {
+                    let patterns = if flag == "--allow-tool" {
+                        &mut server.tool_filter.allow
+                    } else {
+                        &mut server.tool_filter.deny
+                    };
+                    let [_, value, tail @ ..] = options else {
+                        bail!("{} requires a pattern", flag.to_string_lossy());
+                    };
+                    let pattern = value
+                        .to_str()
+                        .filter(|pattern| !pattern.is_empty())
+                        .with_context(|| {
+                            format!("{} requires a pattern", flag.to_string_lossy())
+                        })?;
+                    patterns.push(pattern.into());
+                    options = tail;
+                }
+                [flag, tail @ ..] if flag == "--read-only-tools" => {
+                    ensure!(!server.tool_filter.read_only, "duplicate --read-only-tools");
+                    server.tool_filter.read_only = true;
                     options = tail;
                 }
                 [flag, value, tail @ ..]
@@ -58,10 +92,6 @@ impl Server {
                         "--bearer-token-env is only valid for HTTP servers"
                     );
                     ensure!(server.token_env.is_none(), "duplicate --bearer-token-env");
-                    ensure!(
-                        server.token_file.is_none(),
-                        "--bearer-token-file and --bearer-token-env are mutually exclusive"
-                    );
                     let env = value
                         .to_str()
                         .context("environment variable name must be UTF-8")?;
@@ -72,28 +102,23 @@ impl Server {
                     server.token_env = Some(env.into());
                     options = tail;
                 }
-                [flag, value, tail @ ..] if flag == "--bearer-token-file" => {
+                [flag, ..] if flag == "--bearer-token-command" => {
                     ensure!(
                         server.uri != "stdio://",
-                        "--bearer-token-file is only valid for HTTP servers"
+                        "--bearer-token-command is only valid for HTTP servers"
                     );
-                    ensure!(server.token_file.is_none(), "duplicate --bearer-token-file");
                     ensure!(
-                        server.token_env.is_none(),
-                        "--bearer-token-file and --bearer-token-env are mutually exclusive"
+                        server.token_command.is_none(),
+                        "duplicate --bearer-token-command"
                     );
-                    ensure!(!value.is_empty(), "--bearer-token-file requires a path");
-                    server.token_file = Some(TokenFile::new(value));
-                    options = tail;
-                }
-                [flag, value, tail @ ..] if flag == "--exclude-tool" => {
-                    let tool = value.to_str().context("tool name must be UTF-8")?;
-                    ensure!(!tool.is_empty(), "--exclude-tool requires a tool name");
-                    server.exclude_tools.push(tool.into());
-                    options = tail;
-                }
-                [flag, value, tail @ ..] if flag == "--tool-timeout" => {
-                    server.tool_timeout = parse_tool_timeout(value)?;
+                    let [_, program, tail @ ..] = options else {
+                        bail!("--bearer-token-command requires a program");
+                    };
+                    ensure!(
+                        !program.is_empty(),
+                        "--bearer-token-command requires a program"
+                    );
+                    server.token_command = Some(program.into());
                     options = tail;
                 }
                 [flag, command @ ..] if flag == command_flag => {
@@ -107,41 +132,30 @@ impl Server {
                 _ => bail!("expected MCP server options"),
             }
         }
-        if server.name.is_some() {
-            if server.uri == "stdio://" {
-                ensure!(
-                    !server.command.is_empty(),
-                    "stdio:// requires --command PROGRAM [ARGS...]"
-                );
-            } else {
-                ensure!(
-                    server.command.is_empty(),
-                    "--command is only valid for stdio://"
-                );
-            }
+        ensure!(
+            server.token_env.is_none() || server.token_command.is_none(),
+            "use either --bearer-token-env or --bearer-token-command, not both"
+        );
+        if server.uri == "stdio://" {
+            ensure!(
+                !server.command.is_empty(),
+                "stdio:// requires {command_flag} PROGRAM [ARGS...]"
+            );
+        } else {
+            ensure!(
+                server.command.is_empty(),
+                "{command_flag} is only valid for stdio://"
+            );
         }
         Ok(server)
     }
 
-    pub(crate) fn tool_timeout(&self) -> Duration {
-        self.tool_timeout
-    }
-
-    /// Fail at startup, before any network I/O, when the token file is unusable.
-    /// Later requests read the file again, so a rotated token needs no remount.
-    fn check_token_file(&self) -> Result<()> {
-        if let Some(file) = &self.token_file {
-            let label = self.name.as_deref().unwrap_or("MCP server");
-            file.read()
-                .map(drop)
-                .with_context(|| format!("bearer token for {label}"))?;
-        }
-        Ok(())
+    pub(crate) fn request_timeout(&self, default: Duration) -> Duration {
+        self.request_timeout.unwrap_or(default)
     }
 
     fn bearer_token(&self) -> Result<Option<String>> {
-        if self.token_file.is_some() {
-            // The file is read per request; no copy of the token is held here.
+        if self.token_command.is_some() {
             Ok(None)
         } else if let Some(env) = &self.token_env {
             let token =
@@ -157,64 +171,181 @@ impl Server {
             Ok(None)
         }
     }
-}
 
-/// Seconds, at least 1 and at most an hour: a typo must not turn into "never" or "instantly".
-fn parse_tool_timeout(value: &OsStr) -> Result<Duration> {
-    let secs = value
-        .to_str()
-        .and_then(|text| text.parse::<u64>().ok())
-        .filter(|secs| (1..=3600).contains(secs))
-        .context("--tool-timeout takes whole seconds from 1 to 3600")?;
-    Ok(Duration::from_secs(secs))
-}
-
-pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>)> {
-    match args {
-        [mount, flag, specs @ ..] if flag == "--server" => {
-            parse_named(mount, specs, mcp::DEFAULT_TOOL_TIMEOUT)
+    fn auth<'a>(
+        &mut self,
+        token: Option<&'a str>,
+        token_envs: Arc<[String]>,
+    ) -> Option<credential::Auth<'a>> {
+        match self.token_command.take() {
+            Some(program) => Some(credential::Auth::Command(credential::TokenCommand::new(
+                program, token_envs,
+            ))),
+            None => token.map(credential::Auth::Static),
         }
-        // MOUNT --tool-timeout SECS --server ...: the default for every server that sets none.
-        [mount, flag, secs, server, specs @ ..]
-            if flag == "--tool-timeout" && server == "--server" =>
+    }
+}
+
+fn token_environment(servers: &[Server]) -> Arc<[String]> {
+    std::iter::once(LEGACY_TOKEN_ENV.to_owned())
+        .chain(servers.iter().filter_map(|server| server.token_env.clone()))
+        .collect()
+}
+
+pub(crate) fn command_policy(servers: &[Server]) -> Option<policy::CommandPolicy> {
+    // The policy applies to the whole mount. The parser stores it once to
+    // preserve parse_mount's existing return type and adapter call sites.
+    let (program, timeout) = servers
+        .iter()
+        .find_map(|server| server.policy_command.as_ref())?;
+    let server_names = servers.iter().map(|server| server.name.clone()).collect();
+    Some(policy::CommandPolicy::new(
+        program.clone(),
+        *timeout,
+        token_environment(servers),
+        server_names,
+    ))
+}
+
+fn take_request_timeout<'a>(
+    args: &'a [OsString],
+    timeout: &mut Option<Duration>,
+) -> Result<&'a [OsString]> {
+    if args.first().is_none_or(|arg| arg != "--request-timeout") {
+        return Ok(args);
+    }
+    ensure!(timeout.is_none(), "duplicate --request-timeout");
+    let [_, seconds, rest @ ..] = args else {
+        bail!("--request-timeout requires positive seconds");
+    };
+    *timeout = Some(
+        seconds
+            .to_str()
+            .and_then(|seconds| seconds.parse().ok())
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .filter(|seconds| !seconds.is_zero())
+            .context("--request-timeout requires positive seconds")?,
+    );
+    Ok(rest)
+}
+
+fn leading_options<'a>(
+    mut args: &'a [OsString],
+    timeout: &mut Option<Duration>,
+    policy: &mut Option<PathBuf>,
+    policy_timeout: &mut Option<Duration>,
+) -> Result<&'a [OsString]> {
+    // In the legacy named form the first token is a mountpoint, even if it
+    // spells an option. In the single-server form the second token is positional.
+    while !matches!(args, [_, flag, ..] if flag == "--server")
+        && !matches!(args, [_, flag, _, server, ..] if flag == "--request-timeout" && server == "--server")
+    {
+        match args {
+            [flag, ..] if flag == "--request-timeout" => {
+                args = take_request_timeout(args, timeout)?;
+            }
+            [flag, ..] if flag == "--policy-command" => {
+                ensure!(policy.is_none(), "duplicate --policy-command");
+                let [_, program, tail @ ..] = args else {
+                    bail!("--policy-command requires a program");
+                };
+                ensure!(!program.is_empty(), "--policy-command requires a program");
+                *policy = Some(program.into());
+                args = tail;
+            }
+            [flag, ..] if flag == "--policy-timeout" => {
+                const INVALID_TIMEOUT: &str =
+                    "--policy-timeout requires positive seconds up to 300";
+                ensure!(policy_timeout.is_none(), "duplicate --policy-timeout");
+                let [_, seconds, tail @ ..] = args else {
+                    bail!(INVALID_TIMEOUT);
+                };
+                *policy_timeout = Some(
+                    seconds
+                        .to_str()
+                        .and_then(|seconds| seconds.parse::<f64>().ok())
+                        .filter(|&seconds| seconds <= 300.0)
+                        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                        .filter(|seconds| !seconds.is_zero())
+                        .context(INVALID_TIMEOUT)?,
+                );
+                args = tail;
+            }
+            _ => break,
+        }
+    }
+    Ok(args)
+}
+
+/// Parse shared mount arguments, including the mount-wide policy, and return the default
+/// deadline for resource and tool requests. A named server can override the deadline in its
+/// options before `--command`.
+pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> {
+    let mut timeout = None;
+    let mut policy = None;
+    let mut policy_timeout = None;
+    let args = leading_options(args, &mut timeout, &mut policy, &mut policy_timeout)?;
+    ensure!(
+        policy_timeout.is_none() || policy.is_some(),
+        "--policy-timeout requires --policy-command"
+    );
+    let policy = policy.map(|program| {
+        (
+            program,
+            policy_timeout.unwrap_or(policy::DEFAULT_COMMAND_TIMEOUT),
+        )
+    });
+    let [first, options @ ..] = args else {
+        bail!("expected MCP server options");
+    };
+    let named_options = match options {
+        [flag, seconds, server, ..]
+            if flag == "--request-timeout"
+                && seconds != "--"
+                && seconds != "--resource"
+                && seconds != "--bearer-token-command"
+                && server == "--server" =>
         {
-            parse_named(mount, specs, parse_tool_timeout(secs)?)
+            take_request_timeout(options, &mut timeout)?
         }
-        [uri, mount, options @ ..] => Ok((
-            Path::new(mount),
-            vec![Server::parse(
-                None,
+        _ => options,
+    };
+    if let [flag, specs @ ..] = named_options
+        && flag == "--server"
+    {
+        let mut names = HashSet::new();
+        let mut servers = Vec::new();
+        for spec in specs.split(|arg| arg == "--server") {
+            let [name, uri, options @ ..] = spec else {
+                bail!("--server requires NAME and URI");
+            };
+            let name = name.to_str().context("server name must be UTF-8")?;
+            ensure!(!name.is_empty(), "server name must not be empty");
+            ensure!(names.insert(name), "duplicate server name {name}");
+            servers.push(Server::parse(
+                Some(name.into()),
                 uri,
                 options,
-                mcp::DEFAULT_TOOL_TIMEOUT,
-            )?],
-        )),
-        _ => bail!("expected MCP server options"),
+                &mut timeout,
+            )?);
+        }
+        servers[0].policy_command = policy;
+        return Ok((
+            Path::new(first),
+            servers,
+            timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
+        ));
     }
-}
-
-fn parse_named<'a>(
-    mount: &'a OsString,
-    specs: &[OsString],
-    tool_timeout: Duration,
-) -> Result<(&'a Path, Vec<Server>)> {
-    let mut names = HashSet::new();
-    let mut servers = Vec::new();
-    for spec in specs.split(|arg| arg == "--server") {
-        let [name, uri, options @ ..] = spec else {
-            bail!("--server requires NAME and URI");
-        };
-        let name = name.to_str().context("server name must be UTF-8")?;
-        ensure!(!name.is_empty(), "server name must not be empty");
-        ensure!(names.insert(name), "duplicate server name {name}");
-        servers.push(Server::parse(
-            Some(name.into()),
-            uri,
-            options,
-            tool_timeout,
-        )?);
-    }
-    Ok((Path::new(mount), servers))
+    let [mount, options @ ..] = options else {
+        bail!("expected MCP server options");
+    };
+    let mut server = Server::parse(None, first, options, &mut timeout)?;
+    server.policy_command = policy;
+    Ok((
+        Path::new(mount),
+        vec![server],
+        timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
+    ))
 }
 
 struct StartupFailure {
@@ -223,21 +354,16 @@ struct StartupFailure {
 }
 
 async fn start_server(
-    server: Server,
+    mut server: Server,
     token: Option<String>,
-    token_envs: &[String],
+    token_envs: Arc<[String]>,
     mut cancelled: watch::Receiver<()>,
-    helper: &Path,
+    tools: &ToolForm,
     paths: tree::Paths,
 ) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
+    let auth = server.auth(token.as_deref(), token_envs.clone());
     let label = server.name.as_deref().unwrap_or("MCP server");
-    let connect = mcp::connect(
-        &server.uri,
-        &server.command,
-        token.as_deref(),
-        server.token_file.as_ref(),
-        token_envs,
-    );
+    let connect = mcp::connect(&server.uri, &server.command, auth, &token_envs);
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
@@ -253,9 +379,9 @@ async fn start_server(
             mcp::catalog(
                 service.peer(),
                 &server.resources,
-                helper,
+                &server.tool_filter,
+                tools,
                 paths,
-                &server.exclude_tools,
             ),
         )
         .await?
@@ -297,45 +423,52 @@ async fn stop_servers(services: Vec<mcp::Session>) -> Result<()> {
 
 pub(crate) async fn start_servers(
     servers: Vec<Server>,
-    helper: &Path,
-) -> Result<(tree::Tree, Sessions)> {
+    naming: NamingPolicy,
+    tools: ToolForm,
+    stop: impl Future<Output = ()>,
+) -> Result<Option<(tree::Tree, Sessions)>> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
         "multiple MCP servers require names"
     );
-    let paths = tree::Paths::for_mount(servers.len(), servers[0].name.is_some())?;
-    let helper: Arc<Path> = Arc::from(helper);
-    for server in &servers {
-        server.check_token_file()?;
-    }
+    let names = servers.iter().filter_map(|server| server.name.as_deref());
+    let paths = tree::Paths::for_mount_options(servers.len(), names, naming, &tools)?;
     let tokens: Vec<_> = servers
         .iter()
         .map(Server::bearer_token)
         .collect::<Result<_>>()?;
-    // The transport also removes the legacy global key from stdio children.
-    let token_envs: Arc<[String]> = servers
-        .iter()
-        .filter_map(|server| server.token_env.clone())
-        .collect();
+    let token_envs = token_environment(&servers);
     let (cancel, cancelled) = watch::channel(());
     let mut pending = JoinSet::new();
     for (index, ((server, token), paths)) in servers.into_iter().zip(tokens).zip(paths).enumerate()
     {
         let token_envs = token_envs.clone();
         let cancelled = cancelled.clone();
-        let helper = helper.clone();
+        let tools = tools.clone();
         pending.spawn(async move {
             (
                 index,
-                start_server(server, token, &token_envs, cancelled, &helper, paths).await,
+                start_server(server, token, token_envs, cancelled, &tools, paths).await,
             )
         });
     }
     let mut started = Vec::new();
     let mut failure = None;
     let mut incomplete = Vec::new();
-    while let Some(result) = pending.join_next().await {
+    let mut stop_requested = false;
+    tokio::pin!(stop);
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = &mut stop, if !stop_requested => {
+                stop_requested = true;
+                cancel.send_replace(());
+                continue;
+            }
+            result = pending.join_next() => result,
+        };
+        let Some(result) = result else { break };
         let error = match result {
             Ok((index, Ok(server))) => {
                 started.push((index, server));
@@ -352,10 +485,13 @@ pub(crate) async fn start_servers(
             cancel.send_replace(());
         }
     }
-    if let Some(error) = failure {
+    if stop_requested || failure.is_some() {
         incomplete.extend(started.into_iter().map(|(_, (_, _, service))| service));
-        let _ = stop_servers(incomplete).await;
-        return Err(error);
+        let stopped = stop_servers(incomplete).await;
+        if stop_requested {
+            return stopped.map(|()| None);
+        }
+        return Err(failure.unwrap());
     }
     // The merged tree records each backend by its position in the services slice.
     started.sort_unstable_by_key(|(index, _)| *index);
@@ -374,7 +510,7 @@ pub(crate) async fn start_servers(
         )
     };
     let tree = tree.and_then(|mut tree| {
-        tree.add_search(&helper)?;
+        tree.finish(&tools)?;
         Ok(tree)
     });
     match tree {
@@ -382,7 +518,7 @@ pub(crate) async fn start_servers(
             for service in &services {
                 mcp::watch_resources(service);
             }
-            Ok((tree, Sessions(services)))
+            Ok(Some((tree, Sessions(services))))
         }
         Err(error) => {
             let _ = stop_servers(services).await;
@@ -395,6 +531,7 @@ pub(crate) async fn start_servers(
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn failed_server_cancels_pending_startup() {
         let args = [
@@ -411,10 +548,15 @@ mod tests {
             "bad://unsupported",
         ]
         .map(OsString::from);
-        let (_, servers) = parse_mount(&args).unwrap();
+        let (_, servers, _) = parse_mount(&args).unwrap();
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            start_servers(servers, Path::new("mcpfs")),
+            start_servers(
+                servers,
+                NamingPolicy::Posix,
+                ToolForm::bash("mcpfs"),
+                std::future::pending(),
+            ),
         )
         .await
         .expect("failure should cancel the unresponsive peer")
@@ -445,7 +587,7 @@ mod tests {
             "file://b",
         ]
         .map(OsString::from);
-        let (mountpoint, servers) = parse_mount(&args).unwrap();
+        let (mountpoint, servers, _) = parse_mount(&args).unwrap();
         assert_eq!(mountpoint, Path::new("/mount"));
         let [local, remote] = servers.as_slice() else {
             panic!("expected two servers");
@@ -462,6 +604,179 @@ mod tests {
     }
 
     #[test]
+    fn single_http_server_accepts_repeated_tool_patterns() {
+        let args = [
+            "https://example.test/mcp",
+            "/mount",
+            "--allow-tool",
+            "list_*",
+            "--deny-tool",
+            "*_private",
+            "--allow-tool",
+            "get_*",
+            "--deny-tool",
+            "bad/?",
+            "--read-only-tools",
+        ]
+        .map(OsString::from);
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let filter = &servers[0].tool_filter;
+        assert_eq!(filter.allow, ["list_*", "get_*"]);
+        assert_eq!(filter.deny, ["*_private", "bad/?"]);
+        assert!(filter.read_only);
+    }
+
+    #[test]
+    fn single_stdio_server_keeps_filter_flags_after_command_separator() {
+        let command = ["fixture", "--allow-tool", "literal", "--read-only-tools"];
+        let args = ["stdio://", "/mount", "--deny-tool", "write_*", "--"]
+            .into_iter()
+            .chain(command)
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let server = &servers[0];
+        assert_eq!(server.tool_filter.deny, ["write_*"]);
+        assert!(server.tool_filter.allow.is_empty());
+        assert!(!server.tool_filter.read_only);
+        assert_eq!(server.command, command);
+    }
+
+    #[test]
+    fn named_servers_use_their_own_tool_filters() {
+        let args = [
+            "/mount",
+            "--server",
+            "local",
+            "stdio://",
+            "--allow-tool",
+            "get_*",
+            "--command",
+            "fixture",
+            "--deny-tool",
+            "literal",
+            "--read-only-tools",
+            "--server",
+            "remote",
+            "https://example.test/mcp",
+            "--read-only-tools",
+            "--deny-tool",
+            "list_*",
+        ]
+        .map(OsString::from);
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let [local, remote] = servers.as_slice() else {
+            panic!("expected two servers");
+        };
+        assert_eq!(local.tool_filter.allow, ["get_*"]);
+        assert!(local.tool_filter.deny.is_empty());
+        assert!(!local.tool_filter.read_only);
+        assert_eq!(
+            local.command,
+            ["fixture", "--deny-tool", "literal", "--read-only-tools"]
+        );
+        assert!(remote.tool_filter.allow.is_empty());
+        assert_eq!(remote.tool_filter.deny, ["list_*"]);
+        assert!(remote.tool_filter.read_only);
+    }
+
+    #[test]
+    fn tool_filters_reject_missing_and_empty_patterns_and_duplicate_read_only() {
+        let base = ["https://example.test/mcp", "/mount"].map(OsString::from);
+        for flag in ["--allow-tool", "--deny-tool"] {
+            for value in [None, Some(OsString::new())] {
+                let args: Vec<_> = base
+                    .clone()
+                    .into_iter()
+                    .chain([flag.into()])
+                    .chain(value)
+                    .collect();
+                assert_eq!(
+                    parse_mount(&args).err().unwrap().to_string(),
+                    format!("{flag} requires a pattern")
+                );
+            }
+        }
+        let args = base
+            .into_iter()
+            .chain(["--read-only-tools".into(), "--read-only-tools".into()])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parse_mount(&args).err().unwrap().to_string(),
+            "duplicate --read-only-tools"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn tool_filter_patterns_require_utf8() {
+        #[cfg(unix)]
+        let invalid = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        let invalid = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+        let args = [
+            "https://example.test/mcp".into(),
+            "/mount".into(),
+            "--allow-tool".into(),
+            invalid,
+        ];
+        assert_eq!(
+            parse_mount(&args).err().unwrap().to_string(),
+            "--allow-tool requires a pattern"
+        );
+    }
+
+    #[test]
+    fn credential_command_is_per_http_server_and_excludes_static_tokens() {
+        let args = [
+            "/mount",
+            "--server",
+            "a",
+            "https://example.test/a",
+            "--bearer-token-command",
+            "/helper with spaces",
+            "--server",
+            "b",
+            "https://example.test/b",
+            "--bearer-token-env",
+            "MCP_TEST_TOKEN",
+        ]
+        .map(OsString::from);
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        assert_eq!(
+            servers[0].token_command.as_deref(),
+            Some(Path::new("/helper with spaces"))
+        );
+        assert!(servers[0].bearer_token().unwrap().is_none());
+        assert!(servers[1].token_command.is_none());
+        let legacy = [
+            "https://example.test",
+            "/mount",
+            "--bearer-token-command",
+            "/helper",
+        ]
+        .map(OsString::from);
+        assert!(parse_mount(&legacy).unwrap().1[0].token_command.is_some());
+        for args in [
+            &["stdio://", "/mount", "--bearer-token-command", "/helper"][..],
+            &["https://example.test", "/mount", "--bearer-token-command"],
+            &[
+                "/mount",
+                "--server",
+                "a",
+                "https://example.test",
+                "--bearer-token-env",
+                "MCP_TEST_TOKEN",
+                "--bearer-token-command",
+                "/helper",
+            ],
+        ] {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            assert!(parse_mount(&args).is_err());
+        }
+    }
+
+    #[test]
     fn legacy_mount_options_keep_the_single_server_layout() {
         let args = [
             "stdio://",
@@ -472,11 +787,340 @@ mod tests {
             "fixture",
         ]
         .map(OsString::from);
-        let (mountpoint, servers) = parse_mount(&args).unwrap();
+        let (mountpoint, servers, _) = parse_mount(&args).unwrap();
         assert_eq!(mountpoint, Path::new("/mount"));
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
         assert_eq!(servers[0].command, ["fixture"]);
+    }
+
+    #[test]
+    fn legacy_mount_rejects_missing_stdio_program() {
+        for args in [&["stdio://", "/mount"][..], &["stdio://", "/mount", "--"]] {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            let error = parse_mount(&args).err().unwrap();
+            assert_eq!(error.to_string(), "stdio:// requires -- PROGRAM [ARGS...]");
+        }
+    }
+
+    #[test]
+    fn legacy_mount_rejects_program_for_http() {
+        let args = ["https://example.com/mcp", "/mount", "--", "fixture"].map(OsString::from);
+        let error = parse_mount(&args).err().unwrap();
+        assert_eq!(error.to_string(), "-- is only valid for stdio://");
+    }
+
+    #[test]
+    fn leading_policy_can_be_combined_with_timeout_in_either_order() {
+        let timeout = ["--request-timeout", "0.5"];
+        let policy = ["--policy-command", "/path with spaces/check"];
+        for leading in [[policy, timeout], [timeout, policy]] {
+            let args: Vec<_> = leading
+                .into_iter()
+                .flatten()
+                .chain(["/mnt", "--server", "a", "https://example.test"])
+                .map(OsString::from)
+                .collect();
+            let (mount, servers, timeout) = parse_mount(&args).unwrap();
+            assert_eq!(mount, Path::new("/mnt"));
+            assert_eq!(timeout, Duration::from_millis(500));
+            assert_eq!(
+                servers[0]
+                    .policy_command
+                    .as_ref()
+                    .map(|(path, _)| path.as_path()),
+                Some(Path::new(policy[1])),
+            );
+            assert_eq!(
+                command_policy(&servers).unwrap().timeout(),
+                Duration::from_secs(5)
+            );
+        }
+        for invalid in [
+            &["--policy-command"][..],
+            &[
+                "--policy-command",
+                "a",
+                "--policy-command",
+                "b",
+                "https://example.test",
+                "/mnt",
+            ],
+        ] {
+            let args: Vec<_> = invalid.iter().map(OsString::from).collect();
+            assert!(parse_mount(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn leading_policy_timeout_reaches_the_policy_in_both_mount_forms() {
+        let policy = ["--policy-command", "check"];
+        let request_timeout = ["--request-timeout", "0.5"];
+        for (mount_args, seconds, expected) in [
+            (
+                &["https://example.test", "/mnt"][..],
+                "30.25",
+                Duration::from_millis(30_250),
+            ),
+            (
+                &["/mnt", "--server", "a", "https://example.test"][..],
+                "300",
+                Duration::from_secs(300),
+            ),
+        ] {
+            let policy_timeout = ["--policy-timeout", seconds];
+            for leading in [
+                [policy_timeout, policy, request_timeout],
+                [policy_timeout, request_timeout, policy],
+                [policy, policy_timeout, request_timeout],
+                [policy, request_timeout, policy_timeout],
+                [request_timeout, policy_timeout, policy],
+                [request_timeout, policy, policy_timeout],
+            ] {
+                let args: Vec<_> = leading
+                    .into_iter()
+                    .flatten()
+                    .chain(mount_args.iter().copied())
+                    .map(OsString::from)
+                    .collect();
+                let (mount, servers, timeout) = parse_mount(&args).unwrap();
+                assert_eq!(mount, Path::new("/mnt"));
+                assert_eq!(timeout, Duration::from_millis(500));
+                assert_eq!(command_policy(&servers).unwrap().timeout(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn policy_timeout_rejects_missing_or_invalid_seconds() {
+        for value in [
+            None,
+            Some("bad"),
+            Some("0"),
+            Some("-1"),
+            Some("300.01"),
+            Some("NaN"),
+            Some("inf"),
+        ] {
+            let args: Vec<_> = ["--policy-command", "check", "--policy-timeout"]
+                .into_iter()
+                .chain(value)
+                .map(OsString::from)
+                .collect();
+            assert_eq!(
+                parse_mount(&args).err().unwrap().to_string(),
+                "--policy-timeout requires positive seconds up to 300",
+            );
+        }
+    }
+
+    #[test]
+    fn policy_timeout_requires_a_command_and_can_only_be_set_once() {
+        for (leading, expected) in [
+            (
+                &["--policy-timeout", "10"][..],
+                "--policy-timeout requires --policy-command",
+            ),
+            (
+                &[
+                    "--policy-timeout",
+                    "10",
+                    "--policy-command",
+                    "check",
+                    "--policy-timeout",
+                    "20",
+                ][..],
+                "duplicate --policy-timeout",
+            ),
+        ] {
+            let args: Vec<_> = leading
+                .iter()
+                .copied()
+                .chain(["https://example.test", "/mnt"])
+                .map(OsString::from)
+                .collect();
+            assert_eq!(parse_mount(&args).err().unwrap().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn legacy_mountpoint_can_spell_request_timeout() {
+        for args in [
+            &[
+                "stdio://",
+                "--request-timeout",
+                "--",
+                "python3",
+                "server.py",
+            ][..],
+            &[
+                "--request-timeout",
+                "--server",
+                "fixture",
+                "stdio://",
+                "--command",
+                "python3",
+                "server.py",
+            ],
+        ] {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            let (mount, servers, timeout) = parse_mount(&args).unwrap();
+            assert_eq!(mount, Path::new("--request-timeout"));
+            assert_eq!(servers[0].command, ["python3", "server.py"]);
+            assert_eq!(timeout, DEFAULT_REQUEST_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn legacy_named_mountpoint_can_spell_a_policy_flag() {
+        for mountpoint in ["--policy-command", "--policy-timeout"] {
+            for (request_options, expected) in [
+                (&[][..], DEFAULT_REQUEST_TIMEOUT),
+                (&["--request-timeout", "2"][..], Duration::from_secs(2)),
+            ] {
+                let args: Vec<_> = [mountpoint]
+                    .into_iter()
+                    .chain(request_options.iter().copied())
+                    .chain(["--server", "a", "https://example.test"])
+                    .map(OsString::from)
+                    .collect();
+                let (mount, servers, timeout) = parse_mount(&args).unwrap();
+                assert_eq!(mount, Path::new(mountpoint));
+                assert_eq!(timeout, expected);
+                assert!(command_policy(&servers).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_request_timeout_mountpoint_can_precede_a_credential_command() {
+        let args = [
+            "https://example.test",
+            "--request-timeout",
+            "--bearer-token-command",
+            "--server",
+        ]
+        .map(OsString::from);
+        let (mount, servers, timeout) = parse_mount(&args).unwrap();
+        assert_eq!(mount, Path::new("--request-timeout"));
+        assert_eq!(timeout, DEFAULT_REQUEST_TIMEOUT);
+        assert!(servers[0].name.is_none());
+        assert_eq!(
+            servers[0].token_command.as_deref(),
+            Some(Path::new("--server"))
+        );
+    }
+
+    #[test]
+    fn request_timeout_is_positive_and_does_not_consume_stdio_arguments() {
+        let args = [
+            "--request-timeout",
+            "0.125",
+            "stdio://",
+            "/mount",
+            "--",
+            "program",
+            "--request-timeout",
+            "42",
+        ]
+        .map(OsString::from);
+        let (mount, servers, timeout) = parse_mount(&args).unwrap();
+        assert_eq!(mount, Path::new("/mount"));
+        assert_eq!(timeout, Duration::from_millis(125));
+        assert_eq!(servers[0].command, ["program", "--request-timeout", "42"]);
+        let args = [
+            "/mount",
+            "--request-timeout",
+            "2.5",
+            "--server",
+            "local",
+            "https://example.com",
+        ]
+        .map(OsString::from);
+        assert_eq!(parse_mount(&args).unwrap().2, Duration::from_millis(2500));
+        let args = [
+            "https://example.com",
+            "/mount",
+            "--resource",
+            "repo://item",
+            "--request-timeout",
+            "0.5",
+        ]
+        .map(OsString::from);
+        assert_eq!(parse_mount(&args).unwrap().2, Duration::from_millis(500));
+        let args = ["https://example.com", "/mount"].map(OsString::from);
+        assert_eq!(parse_mount(&args).unwrap().2, DEFAULT_REQUEST_TIMEOUT);
+    }
+
+    #[test]
+    fn named_request_timeout_overrides_the_global_default() {
+        let args = [
+            "--request-timeout",
+            "2.5",
+            "/mount",
+            "--server",
+            "local",
+            "stdio://",
+            "--request-timeout",
+            "0.125",
+            "--command",
+            "program",
+            "--request-timeout",
+            "42",
+            "--server",
+            "remote",
+            "https://example.com",
+            "--server",
+            "slow",
+            "https://example.net",
+            "--request-timeout",
+            "30",
+        ]
+        .map(OsString::from);
+        let (_, servers, default) = parse_mount(&args).unwrap();
+        assert_eq!(default, Duration::from_millis(2500));
+        assert_eq!(
+            servers[0].request_timeout(default),
+            Duration::from_millis(125)
+        );
+        assert_eq!(servers[0].command, ["program", "--request-timeout", "42"]);
+        assert_eq!(servers[1].request_timeout(default), default);
+        assert_eq!(servers[2].request_timeout(default), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn request_timeout_rejects_missing_invalid_and_duplicate_values() {
+        let flag = "--request-timeout";
+        for prefix in [
+            &["https://example.com", "/mount"][..],
+            &["/mount", "--server", "local", "https://example.com"],
+        ] {
+            for (options, expected) in [
+                (&[flag][..], "requires positive seconds"),
+                (&[flag, "0"], "requires positive seconds"),
+                (&[flag, "-1"], "requires positive seconds"),
+                (&[flag, "NaN"], "requires positive seconds"),
+                (&[flag, "inf"], "requires positive seconds"),
+                (&[flag, "foo"], "requires positive seconds"),
+                (&[flag, "1", flag, "2"], "duplicate --request-timeout"),
+            ] {
+                let args: Vec<_> = prefix.iter().chain(options).map(OsString::from).collect();
+                let error = parse_mount(&args).err().unwrap();
+                assert!(error.to_string().contains(expected), "{args:?}: {error}");
+            }
+        }
+        let args = [
+            flag,
+            "1",
+            "/mount",
+            flag,
+            "2",
+            "--server",
+            "name",
+            "https://example.com",
+        ];
+        let error = parse_mount(&args.map(OsString::from)).err().unwrap();
+        assert_eq!(error.to_string(), "duplicate --request-timeout");
     }
 
     #[test]
@@ -501,186 +1145,36 @@ mod tests {
     }
 
     #[test]
-    fn token_file_is_scoped_to_its_server_and_excludes_the_env_form() {
+    fn credential_and_policy_hide_all_mount_token_variables() {
         let args = [
+            "--policy-command",
+            "policy",
             "/mount",
             "--server",
+            "helper",
+            "https://example.test/helper",
+            "--bearer-token-command",
+            "credential",
+            "--server",
             "a",
-            "https://example.com/a",
-            "--bearer-token-file",
-            "/run/a.token",
+            "https://example.test/a",
+            "--bearer-token-env",
+            "A_TOKEN",
             "--server",
             "b",
-            "https://example.com/b",
+            "https://example.test/b",
             "--bearer-token-env",
             "B_TOKEN",
         ]
         .map(OsString::from);
-        let (_, servers) = parse_mount(&args).unwrap();
-        assert_eq!(
-            servers[0].token_file.as_ref().map(|f| f.path()),
-            Some(Path::new("/run/a.token"))
-        );
-        assert!(servers[0].token_env.is_none());
-        assert!(servers[1].token_file.is_none());
-        assert_eq!(servers[1].token_env.as_deref(), Some("B_TOKEN"));
-
-        let single = [
-            "https://example.com/mcp",
-            "/mount",
-            "--bearer-token-file",
-            "/t",
-        ]
-        .map(OsString::from);
-        assert!(parse_mount(&single).unwrap().1[0].token_file.is_some());
-
-        for bad in [
-            &[
-                "/m",
-                "--server",
-                "a",
-                "https://x/y",
-                "--bearer-token-file",
-                "/t",
-                "--bearer-token-env",
-                "E",
-            ][..],
-            &[
-                "/m",
-                "--server",
-                "a",
-                "https://x/y",
-                "--bearer-token-env",
-                "E",
-                "--bearer-token-file",
-                "/t",
-            ],
-            &[
-                "/m",
-                "--server",
-                "a",
-                "https://x/y",
-                "--bearer-token-file",
-                "/t",
-                "--bearer-token-file",
-                "/u",
-            ],
-            &[
-                "/m",
-                "--server",
-                "a",
-                "stdio://",
-                "--bearer-token-file",
-                "/t",
-                "--command",
-                "x",
-            ],
-        ] {
-            let args: Vec<OsString> = bad.iter().map(OsString::from).collect();
-            assert!(parse_mount(&args).is_err(), "{bad:?}");
-        }
-    }
-
-    #[tokio::test]
-    async fn unusable_token_file_fails_startup_naming_server_and_path() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("token");
-        std::fs::write(&path, "hunter2hunter2\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let args: Vec<OsString> = [
-            "/mount",
-            "--server",
-            "secured",
-            // Nothing listens here: reaching the network would give a different error.
-            "http://127.0.0.1:1/mcp",
-            "--bearer-token-file",
-            path.to_str().unwrap(),
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
-        let (_, servers) = parse_mount(&args).unwrap();
-        let error = start_servers(servers, Path::new("mcpfs"))
-            .await
-            .err()
-            .unwrap();
-        let text = format!("{error:#}");
-        assert!(text.contains("bearer token for secured"), "{text}");
-        assert!(text.contains(path.to_str().unwrap()), "{text}");
-        assert!(!text.contains("hunter2"), "{text}");
-    }
-
-    #[test]
-    fn tool_timeout_defaults_to_five_seconds_and_is_set_per_server_or_for_all() {
-        let timeouts = |args: &[&str]| {
-            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-            parse_mount(&args).map(|(_, servers)| {
-                servers
-                    .iter()
-                    .map(|s| s.tool_timeout.as_secs())
-                    .collect::<Vec<_>>()
-            })
+        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let policy = command_policy(&servers).unwrap();
+        let token_envs = token_environment(&servers);
+        let Some(credential::Auth::Command(helper)) = servers[0].auth(None, token_envs) else {
+            panic!("expected a credential helper");
         };
-        let s = "--server";
-        assert_eq!(timeouts(&["/m", s, "a", "https://x/a"]).unwrap(), [5]);
-        assert_eq!(
-            timeouts(&[
-                "/m",
-                "--tool-timeout",
-                "60",
-                s,
-                "a",
-                "https://x/a",
-                s,
-                "b",
-                "https://x/b",
-                "--tool-timeout",
-                "7"
-            ])
-            .unwrap(),
-            [60, 7]
-        );
-        assert_eq!(
-            timeouts(&["https://x/a", "/m", "--tool-timeout", "120"]).unwrap(),
-            [120]
-        );
-        for bad in ["0", "-1", "abc", "3601", "1.5", ""] {
-            assert!(
-                timeouts(&["/m", s, "a", "https://x/a", "--tool-timeout", bad]).is_err(),
-                "{bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn exclude_tool_is_repeatable_and_scoped_to_its_server() {
-        let args = [
-            "/mount",
-            "--server",
-            "a",
-            "https://x/a",
-            "--exclude-tool",
-            "one",
-            "--exclude-tool",
-            "two",
-            "--server",
-            "b",
-            "https://x/b",
-        ]
-        .map(OsString::from);
-        let (_, servers) = parse_mount(&args).unwrap();
-        assert_eq!(servers[0].exclude_tools, ["one", "two"]);
-        assert!(servers[1].exclude_tools.is_empty());
-        let empty = [
-            "/mount",
-            "--server",
-            "a",
-            "https://x/a",
-            "--exclude-tool",
-            "",
-        ]
-        .map(OsString::from);
-        assert!(parse_mount(&empty).is_err());
+        let expected = ["MCPFS_BEARER_TOKEN", "A_TOKEN", "B_TOKEN"];
+        assert_eq!(helper.hidden_env(), expected);
+        assert_eq!(policy.hidden_env(), expected);
     }
 }

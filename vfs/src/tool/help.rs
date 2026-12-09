@@ -1,6 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+// Modified in mcpmount, a project based on openai/mcpfs.
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{self, Write};
 
+use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
 use crate::tree::component;
@@ -49,13 +51,23 @@ fn infer(schema: &Value, root: &Value, budget: &mut usize, work: &mut Work) -> O
     let direct = infer_direct(schema, root, budget, work);
     let conjuncts = schema["allOf"].as_array().map_or(&[][..], Vec::as_slice);
     work.charge(conjuncts.len())?;
-    agreed_type(
+    intersect_types(
         direct.into_iter().chain(
             conjuncts
                 .iter()
                 .filter_map(|s| infer(s, root, budget, work)),
         ),
     )
+}
+
+fn local_ref(schema: &Value) -> Option<&str> {
+    schema["$ref"].as_str()?.strip_prefix('#')
+}
+
+fn resolve_local_ref<'a>(root: &'a Value, fragment: &str, work: &mut Work) -> Option<&'a Value> {
+    work.charge(fragment.len())?;
+    let pointer = percent_decode_str(fragment).decode_utf8().ok()?;
+    root.pointer(&pointer)
 }
 
 fn infer_direct(
@@ -71,9 +83,8 @@ fn infer_direct(
             types.iter().map(declared_type).collect::<Option<_>>()?
         }
         _ => {
-            if let Some(pointer) = schema["$ref"].as_str().and_then(|s| s.strip_prefix('#')) {
-                work.charge(pointer.len())?;
-                return infer(root.pointer(pointer)?, root, budget, work);
+            if let Some(fragment) = local_ref(schema) {
+                return infer(resolve_local_ref(root, fragment, work)?, root, budget, work);
             }
             if let Some(choices) = schema["oneOf"]
                 .as_array()
@@ -97,15 +108,45 @@ fn infer_direct(
     (!types.is_empty()).then(|| types.into_iter().collect::<Vec<_>>().join("|"))
 }
 
-fn agreed_type(mut hints: impl Iterator<Item = String>) -> Option<String> {
+fn intersect_types(mut hints: impl Iterator<Item = String>) -> Option<String> {
     let first = hints.next()?;
-    hints.all(|hint| hint == first).then_some(first)
+    let mut compatible = first.split('|').map(str::to_owned).collect::<BTreeSet<_>>();
+    for hint in hints {
+        let next = hint.split('|').collect::<BTreeSet<_>>();
+        let integers_overlap = (compatible.contains("integer") && next.contains("number"))
+            || (compatible.contains("number") && next.contains("integer"));
+        compatible.retain(|kind| next.contains(kind.as_str()));
+        if integers_overlap {
+            compatible.insert("integer".into());
+        }
+    }
+    (!compatible.is_empty()).then(|| compatible.into_iter().collect::<Vec<_>>().join("|"))
 }
 
-// Constraints in an allOf apply unconditionally. Leave alternatives, references
-// at the object level, and pattern matching to the server.
-fn clauses<'a>(schema: &'a Value, work: &mut Work) -> Option<Vec<&'a Value>> {
+// Root references and allOf apply unconditionally. Leave alternatives, references
+// inside allOf branches, and pattern matching to the server.
+fn clauses<'a>(schema: &'a Value, root: &'a Value, work: &mut Work) -> Option<Vec<&'a Value>> {
     let mut clauses = vec![schema];
+    if std::ptr::eq(schema, root) {
+        let mut visited = HashSet::new();
+        let mut current = root;
+        while let Some(fragment) = local_ref(current) {
+            let Some(target) = resolve_local_ref(root, fragment, work) else {
+                break;
+            };
+            // A nested resource can resolve its local references against a different root.
+            if target.get("$id").is_some()
+                || std::ptr::eq(target, root)
+                || !visited.insert(std::ptr::from_ref(target))
+            {
+                break;
+            }
+            work.charge(1)?;
+            clauses.push(target);
+            current = target;
+        }
+        work.0?;
+    }
     let mut index = 0;
     while let Some(schema) = clauses.get(index) {
         if let Some(children) = schema["allOf"].as_array() {
@@ -156,13 +197,15 @@ fn is_composed(schema: &Value) -> bool {
 }
 
 fn option_type(specs: &[&Value], root: &Value, composed: bool, work: &mut Work) -> String {
-    agreed_type(specs.iter().filter_map(|spec| type_hint(spec, root, work))).unwrap_or_else(|| {
-        if composed || specs.iter().any(|spec| is_composed(spec)) {
-            "json-only".into()
-        } else {
-            "auto".into()
-        }
-    })
+    intersect_types(specs.iter().filter_map(|spec| type_hint(spec, root, work))).unwrap_or_else(
+        || {
+            if composed || specs.iter().any(|spec| is_composed(spec)) {
+                "json-only".into()
+            } else {
+                "auto".into()
+            }
+        },
+    )
 }
 
 pub(super) struct Options<'a> {
@@ -174,7 +217,7 @@ pub(super) fn option_types(schema: &Value, limit: usize) -> Option<Options<'_>> 
     let mut work = Work(Some(limit));
     let composed = is_composed(schema);
     let mut fields = BTreeMap::new();
-    for (name, specs) in properties(&clauses(schema, &mut work)?, &mut work)? {
+    for (name, specs) in properties(&clauses(schema, schema, &mut work)?, &mut work)? {
         let hint = option_type(&specs, schema, composed, &mut work);
         work.0?;
         fields.insert(name, hint);
@@ -284,7 +327,9 @@ pub(super) fn defaults_to_empty_object(input: &Value) -> bool {
                     value.as_object().is_some_and(|p| p.is_empty())
                 }
                 "required" => value.as_array().is_some_and(Vec::is_empty),
-                "additionalProperties" => value.is_boolean(),
+                "additionalProperties" => value.is_boolean() || value.is_object(),
+                "minProperties" => value.as_f64() == Some(0.0),
+                "maxProperties" => value.as_f64().is_some_and(|n| n >= 0.0 && n.fract() == 0.0),
                 _ => false,
             })
         })
@@ -323,7 +368,7 @@ fn detail(out: &mut HelpPage, indent: usize, key: &str, v: &Value) -> fmt::Resul
 fn schema(
     out: &mut HelpPage,
     indent: usize,
-    label: &str,
+    (label, hint): (&str, Option<&str>),
     value: &Value,
     root: &Value,
     flags: bool,
@@ -335,10 +380,11 @@ fn schema(
     let indent = if flags && value["type"] == "object" {
         indent
     } else {
-        let kind = match value.as_bool() {
-            Some(false) => "no values".into(),
-            Some(true) => "any type".into(),
-            None => type_hint(value, root, work)
+        let kind = match (hint, value.as_bool()) {
+            (Some(hint), _) => hint.replace('|', " or "),
+            (_, Some(false)) => "no values".into(),
+            (_, Some(true)) => "any type".into(),
+            _ => type_hint(value, root, work)
                 .unwrap_or_else(|| "type unspecified".into())
                 .replace('|', " or "),
         };
@@ -349,7 +395,7 @@ fn schema(
         line(out, indent, description)?;
     }
     work.0.ok_or(fmt::Error)?;
-    let clauses = clauses(value, work).ok_or(fmt::Error)?;
+    let clauses = clauses(value, root, work).ok_or(fmt::Error)?;
     let properties = properties(&clauses, work).ok_or(fmt::Error)?;
     let required: BTreeSet<_> = clauses
         .iter()
@@ -378,7 +424,9 @@ fn schema(
             .find(|spec| type_hint(spec, root, work).as_deref() == Some(&option_type))
             .unwrap_or(&specs[0]);
         let label = format!("{prefix}{}{status}  ", visible(name));
-        schema(out, indent, &label, field, root, false, work)?;
+        let hint =
+            (!matches!(option_type.as_str(), "auto" | "json-only")).then_some(option_type.as_str());
+        schema(out, indent, (&label, hint), field, root, false, work)?;
     }
     for (key, v) in sorted_fields(value) {
         match key.as_str() {
@@ -396,7 +444,7 @@ fn schema(
                 )?;
             }
             "items" if v.is_object() || v.is_boolean() => {
-                schema(out, indent, "items  ", v, root, false, work)?
+                schema(out, indent, ("items  ", None), v, root, false, work)?
             }
             _ => detail(out, indent, &visible(key), v)?,
         }
@@ -470,7 +518,8 @@ fn render(
     writeln!(out, "\nSYNOPSIS\n  {command} --help")?;
     if default_empty {
         writeln!(out, "  {command} [--pretty]")?;
-    } else if has_named_options {
+    }
+    if has_named_options {
         writeln!(out, "  {command} [--pretty] TOOL_OPTIONS")?;
     }
     write!(
@@ -495,10 +544,12 @@ fn render(
             line(out, 2, "The schema allows additional properties.")?;
         }
     }
-    schema(out, 2, "", input, input, true, &mut work)?;
+    schema(out, 2, ("", None), input, input, true, &mut work)?;
     out.write_str("\nOUTPUT SCHEMA\n")?;
     match desc.get("outputSchema") {
-        Some(output) if !output.is_null() => schema(out, 2, "", output, output, false, &mut work)?,
+        Some(output) if !output.is_null() => {
+            schema(out, 2, ("", None), output, output, false, &mut work)?
+        }
         _ => line(out, 2, "No output schema supplied.")?,
     }
     Ok(())
@@ -507,6 +558,21 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_schema_references_decode_percent_escaped_fragments() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "$defs": {"display label/~1": {"type": "string"}},
+            "properties": {
+                "label": {"$ref": "#/$defs/display%20label%7E1%7E01"}
+            }
+        });
+        let options = option_types(&schema, 1024).unwrap();
+        let args = ["--fields", "label", &options.fields["label"], "001"].map(Into::into);
+        let value: Value = serde_json::from_slice(&super::super::input(&args).unwrap()).unwrap();
+        assert_eq!(value, serde_json::json!({"label": "001"}));
+    }
 
     #[test]
     fn help_preflight_counts_schema_nodes_keys_and_utf8_bytes() {

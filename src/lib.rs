@@ -1,3 +1,6 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+// Modified in mcpmount, a project based on openai/mcpfs.
+
 use std::ffi::OsString;
 use std::path::Path;
 

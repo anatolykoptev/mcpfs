@@ -1,3 +1,4 @@
+# Modified in mcpmount, a project based on openai/mcpfs.
 [package]
 name = "mcpfs-fusefs"
 version.workspace = true
@@ -6,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 description = "Mount MCP filesystems locally through Linux FUSE"
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 anyhow.workspace = true
 fuser = { version = "0.16", default-features = false, features = ["abi-7-31"] }
 libc.workspace = true

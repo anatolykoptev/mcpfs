@@ -1,3 +1,4 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 use super::*;
 use tokio::sync::oneshot;
 
@@ -37,6 +38,21 @@ async fn waiter_can_fill_cache_after_an_inflight_error() {
         .await
         .unwrap();
     assert!(Arc::ptr_eq(&retry.unwrap().bytes, &hit.bytes));
+}
+
+#[tokio::test]
+async fn dropping_all_waiters_removes_the_pending_read() {
+    let cache = Cache::default();
+    let item = resource(1);
+    let mut first = Box::pin(cache.get(&item, std::future::pending()));
+    let mut second = Box::pin(cache.get(&item, std::future::pending()));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(first);
+    assert!(cache.state.lock().unwrap().pending.contains_key(&item));
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(second);
+    assert!(cache.state.lock().unwrap().pending.is_empty());
 }
 
 #[tokio::test]

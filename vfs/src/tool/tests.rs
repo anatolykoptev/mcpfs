@@ -1,3 +1,4 @@
+// Modified in mcpmount, a project based on openai/mcpfs.
 use super::*;
 use serde_json::json;
 use std::io::Write;
@@ -25,7 +26,12 @@ fn descriptor() -> Value {
 
 // Capture the argv that the generated script would exec. The kernel test uses the real helper.
 fn shell(desc: &Value, args: &[&str]) -> Output {
-    let script = script(Path::new("/a b/c'd"), desc["name"].as_str().unwrap(), desc);
+    let script = script(
+        Path::new("/a b/c'd"),
+        Path::new(DEFAULT_BASH),
+        desc["name"].as_str().unwrap(),
+        desc,
+    );
     shell_script(&script, args)
 }
 
@@ -40,16 +46,16 @@ fn shell_script(script: &[u8], args: &[&str]) -> Output {
         .unwrap()
         .write_all(script)
         .unwrap();
-    let output = Command::new("/bin/bash")
+    let output = Command::new("bash")
         .args([
             "-c",
-            "exec() { printf '%s\\0' \"$@\"; exit 0; }; script=$1; shift; source \"$script\"",
+            "PATH=/no-external-commands; exec() { printf '%s\\0' \"$@\"; exit 0; }; script=$1; shift; source \"$script\"",
             "mounted tool",
         ])
         .arg(&path)
         .args(args)
         .env_clear()
-        .env("PATH", "/no-external-commands")
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .output();
     std::fs::remove_file(path).unwrap();
     output.unwrap()
@@ -147,13 +153,29 @@ fn empty_parameters_are_distinct_from_constraints_without_named_properties() {
 }
 
 #[test]
+fn synopsis_shows_named_input_for_an_optional_argument_object() {
+    let mut desc = descriptor();
+    desc["inputSchema"] = json!({"type": "object"});
+    let help = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
+    assert!(help.contains("choose [--pretty]\n"), "{help}");
+    assert!(help.contains("choose [--pretty] TOOL_OPTIONS"), "{help}");
+    assert_eq!(
+        arguments(&desc, &["--label=meeting"]).unwrap(),
+        json!({"label": "meeting"})
+    );
+}
+
+#[test]
 fn script_starts_with_readable_metadata_comments() {
     let desc = descriptor();
-    let source = String::from_utf8(script(Path::new("/driver"), "choose", &desc)).unwrap();
+    let bash = Path::new("/nix/store/example-bash/bin/bash");
+    let source = String::from_utf8(script(Path::new("/driver"), bash, "choose", &desc)).unwrap();
     let (header, logic) = source
         .split_once("\n\n# --- Executable logic ---\n")
         .unwrap();
-    assert!(header.starts_with("#!/bin/bash\n# NAME\n#   choose\n#\n# DESCRIPTION\n"));
+    let (shebang, comments) = header.split_once('\n').unwrap();
+    assert_eq!(shebang.strip_prefix("#!").unwrap(), bash.to_str().unwrap());
+    assert!(comments.starts_with("# NAME\n#   choose\n#\n# DESCRIPTION\n"));
     assert!(header.lines().all(|line| line.starts_with('#')));
     let help = shell(&desc, &["--help"]);
     assert!(help.status.success());
@@ -241,6 +263,35 @@ fn named_options_preserve_types_delimiters_and_literal_values() {
 }
 
 #[test]
+fn bare_calls_respect_property_counts_and_schema_constraints() {
+    for (schema, empty) in [
+        (json!({"additionalProperties": {"type": "string"}}), true),
+        (json!({"minProperties": 0, "maxProperties": 3}), true),
+        (json!({"minProperties": 0.0, "maxProperties": 3.0}), true),
+        (json!({"maxProperties": 0.0}), true),
+        (json!({"properties": {"name": {"type": "string"}}}), false),
+        (
+            json!({"patternProperties": {"^name": {"type": "string"}}}),
+            false,
+        ),
+        (json!({"minProperties": 1}), false),
+        (json!({"maxProperties": -1}), false),
+        (json!({"maxProperties": 0.5}), false),
+        (json!({"required": ["name"]}), false),
+        (json!({"allOf": [{"type": "object"}]}), false),
+    ] {
+        let mut desc = descriptor();
+        desc["inputSchema"] = schema;
+        desc["inputSchema"]["type"] = json!("object");
+        let output = shell(&desc, &[]);
+        assert!(output.status.success());
+        let words = String::from_utf8(output.stdout).unwrap();
+        let expected = if empty { "--stdin-or-empty\0" } else { "-\0" };
+        assert!(words.ends_with(expected), "{words:?}");
+    }
+}
+
+#[test]
 fn recursive_references_require_explicit_json() {
     let desc = json!({"name":"example", "inputSchema":{
         "type":"object", "$defs":{"loop":{"$ref":"#/$defs/loop"}},
@@ -320,6 +371,30 @@ fn composed_schemas_share_types_and_required_names_between_help_and_flags() {
 }
 
 #[test]
+fn named_options_intersect_compatible_all_of_types() {
+    let mut desc = descriptor();
+    desc["inputSchema"] = json!({
+        "type": "object",
+        "properties": {
+            "count": {"allOf": [{"type": ["integer", "string"]}, {"type": "number"}]}
+        },
+        "allOf": [
+            {"properties": {"size": {"type": "number"}}},
+            {"properties": {"size": {"type": ["integer", "string"]}}}
+        ]
+    });
+    assert_eq!(
+        arguments(&desc, &["--count=5", "--size=7"]).unwrap(),
+        json!({"count": 5, "size": 7})
+    );
+    assert!(arguments(&desc, &["--count=5.5"]).is_err());
+    assert!(arguments(&desc, &["--size=7.5"]).is_err());
+    let help = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
+    assert!(help.contains("--count  integer\n"), "{help}");
+    assert!(help.contains("--size  integer\n"), "{help}");
+}
+
+#[test]
 fn omitted_helper_input_defaults_to_an_empty_object() {
     assert_eq!(input(&[]).unwrap(), b"{}");
 }
@@ -354,11 +429,85 @@ fn malformed_options_cannot_turn_into_another_argument() {
 }
 
 #[test]
+fn root_reference_exposes_its_named_properties() {
+    for reference in [
+        "#/$defs/Arguments",
+        "#/$defs/Argument%20object",
+        "#/$defs/alias",
+    ] {
+        let mut desc = descriptor();
+        let object = json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"]
+        });
+        desc["inputSchema"] = json!({
+            "$ref": reference,
+            "$defs": {
+                "Arguments": object,
+                "Argument object": object,
+                "alias": {"$ref": "#/$defs/Argument%20object"}
+            }
+        });
+        assert_eq!(
+            arguments(&desc, &["--name=001"]).unwrap(),
+            json!({"name": "001"})
+        );
+        let help = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
+        assert!(help.contains("--name (required)  string"), "{help}");
+    }
+}
+
+#[test]
+fn root_reference_cycle_preserves_named_properties() {
+    let desc = json!({"name": "choose", "inputSchema": {
+        "$ref": "#/$defs/alias",
+        "$defs": {"alias": {"$ref": "#", "properties": {"name": {"type": "string"}}}}
+    }});
+    assert_eq!(
+        arguments(&desc, &["--name=001"]).unwrap(),
+        json!({"name": "001"})
+    );
+}
+
+#[test]
+fn root_reference_does_not_infer_fields_from_an_embedded_resource() {
+    let desc = json!({"name": "choose", "inputSchema": {
+        "$ref": "#/$defs/alias",
+        "$defs": {
+            "Args": {"properties": {"label": {"type": "integer"}}},
+            "alias": {
+                "$id": "https://example.test/embedded",
+                "$ref": "#/$defs/Args",
+                "properties": {"aliasFlag": {"type": "boolean"}},
+                "$defs": {"Args": {"properties": {"label": {"type": "string"}}}}
+            }
+        }
+    }});
+    for arg in ["--label=5", "--aliasFlag"] {
+        let error = arguments(&desc, &[arg]).unwrap_err().to_string();
+        assert!(error.contains("Pass a JSON object"), "{error}");
+    }
+    assert_eq!(
+        arguments(&desc, &[r#"{"label":"5"}"#]).unwrap(),
+        json!({"label": "5"})
+    );
+}
+
+#[test]
 fn help_limit_counts_shell_comment_bytes_and_retains_named_options() {
     let mut desc = descriptor();
     desc["description"] = json!("Choose café.\n\nChoose a size.");
-    let generate =
-        |limit| script_with_limits(Path::new("/a b/c'd"), "choose", &desc, limit, OPTION_LIMIT);
+    let generate = |limit| {
+        script_with_limits(
+            Path::new("/a b/c'd"),
+            Path::new(DEFAULT_BASH),
+            "choose",
+            &desc,
+            limit,
+            OPTION_LIMIT,
+        )
+    };
     let normal = generate(HELP_LIMIT);
     let header = std::str::from_utf8(&normal)
         .unwrap()
@@ -387,8 +536,16 @@ fn option_limit_counts_escaped_bytes_and_falls_back_to_explicit_json() {
     let desc = json!({"inputSchema": {"type":"object", "properties": {
         "name's": {"type":"string"}, "quantity": {"type":"integer"}
     }}});
-    let generate =
-        |limit| script_with_limits(Path::new("/a b/c'd"), "choose", &desc, HELP_LIMIT, limit);
+    let generate = |limit| {
+        script_with_limits(
+            Path::new("/a b/c'd"),
+            Path::new(DEFAULT_BASH),
+            "choose",
+            &desc,
+            HELP_LIMIT,
+            limit,
+        )
+    };
     let normal = generate(OPTION_LIMIT);
     let script = std::str::from_utf8(&normal).unwrap();
     let (_, cases) = script.split_once("  case \"$1\" in\n").unwrap();
