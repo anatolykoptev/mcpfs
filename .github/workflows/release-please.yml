@@ -1,0 +1,132 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+# Least privilege by default; each job grants only what it needs.
+permissions: {}
+
+# One release run at a time: the lock job pushes to the release PR branch,
+# which release-please rewrites on every push to main.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Release PR / tag
+    runs-on: ubuntu-24.04-arm
+    permissions: {}
+    outputs:
+      prs_created: ${{ steps.release.outputs.prs_created }}
+      pr_branch: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
+    steps:
+      # An App token, not GITHUB_TOKEN: PRs and tags made with GITHUB_TOKEN do not start
+      # workflow runs, so the release PR would get no checks and the tag would not start
+      # release-build.yml. Scoped to what release-please writes: tag + release, PR, labels.
+      - name: Mint the release bot token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: bot-token
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Run release-please
+        uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
+        id: release
+        with:
+          token: ${{ steps.bot-token.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  lock:
+    name: Refresh Cargo.lock on the release PR
+    needs: release-please
+    if: needs.release-please.outputs.prs_created == 'true' && needs.release-please.outputs.pr_branch != ''
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the release PR branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.pr_branch }}
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        # dtolnay/rust-toolchain has no release tags beyond v1; pinned to master head 2026-11-15.
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+
+      # Fill the registry cache from this branch's own lock. Without --locked, cargo only
+      # re-resolves the bumped workspace members and keeps every locked third-party version;
+      # the drift check below fails the job if anything else moved.
+      - name: Fetch the locked dependencies
+        run: cargo fetch
+
+      # release-please bumps Cargo.toml only; the lock must follow or `--locked` builds fail.
+      # --workspace --offline rewrites the workspace members' versions and nothing else:
+      # a plain `cargo update` would bump third-party dependencies as a release side effect.
+      - name: Regenerate Cargo.lock
+        run: cargo update --workspace --offline
+
+      - name: Check that only workspace member versions changed
+        run: |
+          git show HEAD:Cargo.lock > /tmp/Cargo.lock.before
+          cargo metadata --no-deps --offline --format-version 1 > /tmp/metadata.json
+          python3 -I - /tmp/Cargo.lock.before Cargo.lock /tmp/metadata.json <<'PY'
+          import json, sys, tomllib
+
+          def packages(path):
+              with open(path, "rb") as f:
+                  return tomllib.load(f)["package"]
+
+          with open(sys.argv[3]) as f:
+              members = {p["name"] for p in json.load(f)["packages"]}
+
+          def normalized(path):
+              # Every entry is kept, in order; only a workspace member's version is blanked.
+              out = []
+              for p in packages(path):
+                  p = dict(p)
+                  if p["name"] in members and "source" not in p:
+                      p["version"] = ""
+                  out.append(p)
+              return out
+
+          before, after = normalized(sys.argv[1]), normalized(sys.argv[2])
+          if before != after:
+              names = sorted({p["name"] for p in before + after if p not in before or p not in after})
+              sys.exit("Cargo.lock drift beyond workspace member versions: " + ", ".join(names))
+          PY
+
+      # The write token is minted last, scoped to contents, and given to the push step only.
+      - name: Mint the release bot token
+        id: bot-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Commit Cargo.lock to the release PR
+        env:
+          BRANCH: ${{ needs.release-please.outputs.pr_branch }}
+          BOT_TOKEN: ${{ steps.bot-token.outputs.token }}
+        run: |
+          if git diff --quiet -- Cargo.lock; then
+            echo "Cargo.lock already matches the release PR"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.lock
+          git commit -m "chore: refresh Cargo.lock for the release"
+          git push "https://x-access-token:${BOT_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${BRANCH}"
