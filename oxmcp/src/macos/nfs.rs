@@ -15,7 +15,7 @@ use nfs3_server::vfs::{
     DirEntryPlus, FileHandleU64, NextResult, NfsReadFileSystem, ReadDirPlusIterator, ReadResult,
 };
 use oxmcp_ioctl::lookup::{Command, DIRECTORY, OpenName};
-use oxmcp_vfs::{Attr, FileKind, FsError, InodeKind, Vfs};
+use oxmcp_vfs::{Attr, FileKind, FsError, InodeKind, Vfs, View};
 use tokio::sync::{Notify, Semaphore, TryAcquireError, watch};
 
 use super::calls::{ACK_ID, Calls, DIRECTORY_ID};
@@ -32,6 +32,14 @@ const HOLD: Duration = Duration::from_secs(3);
 const FETCH_WINDOW: Duration = Duration::from_secs(34);
 const RETRY_GRACE: Duration = Duration::from_secs(16 + 2);
 const MAX_READ: u32 = 1024 * 1024;
+
+tokio::task_local! {
+    /// The catalog snapshot of the NFS call being served. `NfsAdapter::scope_request` sets it
+    /// around the whole call, so the parent `getattr`, the `lookup` and the child `getattr` of
+    /// one LOOKUP, or the directory `getattr` and the entries of one READDIRPLUS, answer from
+    /// one view.
+    static REQUEST_VIEW: Arc<View>;
+}
 
 struct Snapshot {
     vfs: Arc<Vfs>,
@@ -281,12 +289,17 @@ pub struct Adapter {
     fetches: FetchQueue,
     snapshot_waiters: Semaphore,
     stopping: watch::Sender<bool>,
+    /// How many times the adapter has taken a view from the `Vfs`: the guard behind the
+    /// one-view-per-request tests.
+    #[cfg(test)]
+    views: std::sync::atomic::AtomicUsize,
 }
 
 impl Adapter {
     pub fn new(vfs: Arc<Vfs>) -> Result<Self, FsError> {
+        let view = vfs.view();
         let ids = Ids::build(|ino| {
-            vfs.readdir(ino, 2).map(|entries| {
+            view.readdir(ino, 2).map(|entries| {
                 entries.map(|entry| (entry.ino, entry.name.as_bytes().to_vec(), entry.kind))
             })
         })?;
@@ -303,7 +316,26 @@ impl Adapter {
             fetches: FetchQueue::new(FETCH_SLOTS, FETCH_QUEUE),
             snapshot_waiters: Semaphore::new(SNAPSHOT_WAITERS),
             stopping: watch::channel(false).0,
+            #[cfg(test)]
+            views: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Take a view from the `Vfs`. Everything that does so goes through here, so a test can
+    /// count what a request costs.
+    fn take_view(&self) -> Arc<View> {
+        #[cfg(test)]
+        self.views
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.vfs.view()
+    }
+
+    /// The view of the NFS call being served; a call made outside `scope_request` (the direct
+    /// calls of the tests) takes its own.
+    fn request_view(&self) -> Arc<View> {
+        REQUEST_VIEW
+            .try_with(Arc::clone)
+            .unwrap_or_else(|_| self.take_view())
     }
 
     pub fn expire(&self) {
@@ -321,10 +353,15 @@ impl Adapter {
         self.snapshots.lock().unwrap().clear();
     }
 
-    async fn snapshot(&self, ino: u64, read: bool) -> Result<SnapshotReply<Snapshot>, nfsstat3> {
+    async fn snapshot(
+        &self,
+        view: &Arc<View>,
+        ino: u64,
+        read: bool,
+    ) -> Result<SnapshotReply<Snapshot>, nfsstat3> {
         let request_timeout = self
             .vfs
-            .fetch_request_timeout(ino)
+            .fetch_request_timeout(view, ino)
             .map_err(filesystem_error)?;
         let cap = |window: Duration| request_timeout.map_or(window, |timeout| window.min(timeout));
         let hold_until = Instant::now() + cap(HOLD);
@@ -364,7 +401,7 @@ impl Adapter {
                 let fetch = if resource {
                     Some(
                         self.fetches
-                            .submit(deadline, open_snapshot(self.vfs.clone(), ino))?,
+                            .submit(deadline, open_snapshot(self.vfs.clone(), view.clone(), ino))?,
                     )
                 } else {
                     None
@@ -377,6 +414,7 @@ impl Adapter {
                 }
                 let fetching = slot.clone();
                 let vfs = self.vfs.clone();
+                let view = view.clone();
                 let mut stop = stop.clone();
                 tokio::spawn(async move {
                     let result = tokio::select! {
@@ -385,7 +423,7 @@ impl Adapter {
                         result = async {
                             match fetch {
                                 Some(fetch) => fetch.await,
-                                None => open_snapshot(vfs, ino).await,
+                                None => open_snapshot(vfs, view, ino).await,
                             }
                         } => result,
                     };
@@ -437,9 +475,9 @@ impl Adapter {
         }
     }
 
-    fn listing_attrs(&self, id: u64, ino: u64) -> Result<Option<fattr3>, nfsstat3> {
-        if !self.is_resource(ino)? {
-            return self.attrs(id, ino, None).map(Some);
+    fn listing_attrs(&self, view: &View, id: u64, ino: u64) -> Result<Option<fattr3>, nfsstat3> {
+        if !self.is_resource(view, ino)? {
+            return self.attrs(view, id, ino, None).map(Some);
         }
         let Some(slot) = self.snapshots.lock().unwrap().get(&ino).cloned() else {
             return Ok(None);
@@ -448,12 +486,12 @@ impl Adapter {
         snapshot
             .map(|snapshot| {
                 slot.after_disclosure(&snapshot);
-                self.attrs(id, ino, Some(snapshot.fh))
+                self.attrs(view, id, ino, Some(snapshot.fh))
             })
             .transpose()
     }
 
-    fn attrs(&self, id: u64, ino: u64, fh: Option<u64>) -> Result<fattr3, nfsstat3> {
+    fn attrs(&self, view: &View, id: u64, ino: u64, fh: Option<u64>) -> Result<fattr3, nfsstat3> {
         let Attr {
             size,
             perm,
@@ -462,7 +500,7 @@ impl Adapter {
             timestamp,
             modified,
             ..
-        } = self.vfs.attr(ino, fh).map_err(filesystem_error)?;
+        } = self.vfs.attr(view, ino, fh).map_err(filesystem_error)?;
         let mut attr = self.attributes(id, kind, size, perm.into());
         attr.nlink = if kind == FileKind::Directory {
             nlink
@@ -496,14 +534,15 @@ impl Adapter {
         }
     }
 
-    fn is_resource(&self, ino: u64) -> Result<bool, nfsstat3> {
+    fn is_resource(&self, view: &View, ino: u64) -> Result<bool, nfsstat3> {
         Ok(matches!(
-            self.vfs.inode_kind(ino).map_err(filesystem_error)?,
+            view.inode_kind(ino).map_err(filesystem_error)?,
             InodeKind::Resource | InodeKind::SkillFile
         ))
     }
 
     async fn lookup_id(&self, dir: u64, name: &[u8]) -> Result<u64, nfsstat3> {
+        let view = self.request_view();
         if dir < DIRECTORY_ID {
             return if dir == ROOT && name == DIRECTORY.as_bytes() {
                 Ok(DIRECTORY_ID)
@@ -530,13 +569,13 @@ impl Adapter {
         if dir == DIRECTORY_ID {
             let open = OpenName::parse(name).ok_or(NFS3ERR_NOENT)?;
             let ino = self.ids.entry(open.tool)?.ino;
-            if self.vfs.inode_kind(ino).map_err(filesystem_error)? != InodeKind::Tool {
+            if view.inode_kind(ino).map_err(filesystem_error)? != InodeKind::Tool {
                 return Err(NFS3ERR_NOENT);
             }
             return self.calls.open(open, ino);
         }
         let command = Command::parse(name).ok_or(NFS3ERR_NOENT)?;
-        self.calls.command(&self.vfs, dir, command).await
+        self.calls.command(&self.vfs, &view, dir, command).await
     }
 
     async fn read_id(
@@ -545,6 +584,7 @@ impl Adapter {
         offset: u64,
         count: u32,
     ) -> Result<(post_op_attr, Vec<u8>, bool), nfsstat3> {
+        let view = self.request_view();
         let count = count.min(MAX_READ);
         let (attr, bytes, include_attr) = if id < DIRECTORY_ID {
             let entry = self.ids.entry(id)?;
@@ -554,11 +594,11 @@ impl Adapter {
             let SnapshotReply {
                 snapshot,
                 attributes,
-            } = self.snapshot(entry.ino, true).await?;
-            let attr = self.attrs(id, entry.ino, Some(snapshot.fh))?;
+            } = self.snapshot(&view, entry.ino, true).await?;
+            let attr = self.attrs(&view, id, entry.ino, Some(snapshot.fh))?;
             let bytes = self
                 .vfs
-                .read(entry.ino, snapshot.fh, offset, count)
+                .read(&view, entry.ino, snapshot.fh, offset, count)
                 .map_err(filesystem_error)?;
             (attr, bytes.as_ref().to_vec(), attributes)
         } else if Calls::is_result(id) {
@@ -598,6 +638,13 @@ impl NfsReadFileSystem for NfsAdapter {
         ROOT.into()
     }
 
+    fn scope_request<F>(&self, request: F) -> impl Future<Output = F::Output> + Send
+    where
+        F: Future + Send,
+    {
+        REQUEST_VIEW.scope(self.0.take_view(), request)
+    }
+
     fn authorize(&self, auth: Option<&auth_unix>) -> bool {
         auth.is_some_and(|auth| auth.uid == self.0.uid || auth.uid == 0)
     }
@@ -617,13 +664,14 @@ impl NfsReadFileSystem for NfsAdapter {
         let id = handle.as_u64();
         let fs = &self.0;
         if id < DIRECTORY_ID {
+            let view = fs.request_view();
             let ino = fs.ids.entry(id)?.ino;
-            let snapshot = if fs.is_resource(ino)? {
-                Some(fs.snapshot(ino, false).await?.snapshot.fh)
+            let snapshot = if fs.is_resource(&view, ino)? {
+                Some(fs.snapshot(&view, ino, false).await?.snapshot.fh)
             } else {
                 None
             };
-            return fs.attrs(id, ino, snapshot);
+            return fs.attrs(&view, id, ino, snapshot);
         }
         if Calls::is_result(id) {
             return fs.calls.result(id, false, |packet| {
@@ -680,6 +728,7 @@ impl NfsReadFileSystem for NfsAdapter {
         };
         Ok(Entries {
             adapter: &self.0,
+            view: self.0.request_view(),
             children,
         })
     }
@@ -710,6 +759,7 @@ impl NfsReadFileSystem for NfsAdapter {
 
 struct Entries<'a> {
     adapter: &'a Adapter,
+    view: Arc<View>,
     children: Listing,
 }
 
@@ -719,7 +769,10 @@ impl Entries<'_> {
         let (name, name_attributes) = if id < DIRECTORY_ID {
             let target = self.adapter.ids.entry(id)?;
             let name = dot.map_or(target.name.as_slice(), |name| name).to_vec();
-            (name, self.adapter.listing_attrs(id, target.ino)?)
+            (
+                name,
+                self.adapter.listing_attrs(&self.view, id, target.ino)?,
+            )
         } else {
             let attr = self.adapter.attributes(id, FileKind::Directory, 0, 0o500);
             (dot.unwrap().to_vec(), Some(attr))
@@ -746,8 +799,8 @@ impl ReadDirPlusIterator<FileHandleU64> for Entries<'_> {
     }
 }
 
-async fn open_snapshot(vfs: Arc<Vfs>, ino: u64) -> FetchResult {
-    let opened = vfs.open(ino).await.map_err(filesystem_error)?;
+async fn open_snapshot(vfs: Arc<Vfs>, view: Arc<View>, ino: u64) -> FetchResult {
+    let opened = vfs.open(&view, ino).await.map_err(filesystem_error)?;
     Ok(Arc::new(Snapshot {
         vfs,
         ino,
@@ -812,6 +865,141 @@ mod tests {
             assert!(bytes.starts_with(b"#!/bin/bash\n"));
             assert!(eof);
         }
+        adapter.shutdown();
+        sessions.shutdown().await.unwrap();
+    }
+
+    /// One NFS RPC over an in-memory stream to the real server loop, so the call goes through the
+    /// vendored dispatch that establishes the per-call view.
+    async fn rpc(
+        client: &mut tokio::io::DuplexStream,
+        xid: u32,
+        program: (u32, u32, u32),
+        args: &impl nfs3_server::nfs3_types::xdr_codec::Pack,
+    ) -> Vec<u8> {
+        use nfs3_server::nfs3_types::rpc::fragment_header;
+        use nfs3_server::nfs3_types::xdr_codec::Pack;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut body = Vec::new();
+        // AUTH_UNIX as the mounting user (the adapter refuses other credentials), then a null verifier.
+        // SAFETY: this getter takes no arguments.
+        let uid = unsafe { libc::geteuid() };
+        let credential = [1, 20, 0, 0, uid, 0, 0, 0, 0];
+        for word in [xid, 0, 2, program.0, program.1, program.2]
+            .into_iter()
+            .chain(credential)
+        {
+            word.pack(&mut body).unwrap();
+        }
+        args.pack(&mut body).unwrap();
+        let mut frame = fragment_header::new(u32::try_from(body.len()).unwrap(), true)
+            .into_xdr_buf()
+            .to_vec();
+        frame.extend(body);
+        client.write_all(&frame).await.unwrap();
+        let mut header = [0; 4];
+        client.read_exact(&mut header).await.unwrap();
+        let mut reply = vec![0; (u32::from_be_bytes(header) & 0x7fff_ffff) as usize];
+        client.read_exact(&mut reply).await.unwrap();
+        // Skip the accepted-reply header: xid, REPLY, MSG_ACCEPTED, verifier flavor and length,
+        // SUCCESS.
+        reply.split_off(24)
+    }
+
+    /// Every NFS call takes exactly one view from the `Vfs`: LOOKUP (parent `getattr`, `lookup`,
+    /// child `getattr`) and READDIRPLUS (directory `getattr`, then the entries) answer from one.
+    #[tokio::test]
+    async fn an_nfs_call_takes_one_view() {
+        use nfs3_server::nfs3_types::mount;
+        use nfs3_server::nfs3_types::nfs3::{
+            self, LOOKUP3args, LOOKUP3res, NFS_PROGRAM, READDIRPLUS3args, READDIRPLUS3res,
+            cookieverf3, diropargs3, nfs_fh3,
+        };
+        use nfs3_server::nfs3_types::xdr_codec::{Opaque, Unpack};
+        use nfs3_server::stream::NfsStreamServer;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let mut args = [
+            "/mount",
+            "--server",
+            "fixture",
+            "stdio://",
+            "--command",
+            "python3",
+        ]
+        .map(std::ffi::OsString::from)
+        .to_vec();
+        args.push(fixture.into());
+        let (_, servers, _) = oxmcp_vfs::parse_mount(&args).unwrap();
+        let (vfs, sessions) =
+            Vfs::connect(servers, oxmcp_vfs::MountOptions::posix("oxmcp-tool"), None)
+                .await
+                .unwrap();
+        let adapter = Arc::new(Adapter::new(vfs).unwrap());
+        let (mut client, stream) = tokio::io::duplex(1 << 20);
+        let served = adapter.clone();
+        let server = tokio::spawn(async move {
+            let _ = NfsStreamServer::read_only(NfsAdapter(served))
+                .serve(stream)
+                .await;
+        });
+
+        let mnt = (
+            mount::PROGRAM,
+            mount::VERSION,
+            mount::MOUNT_PROGRAM::MOUNTPROC3_MNT as u32,
+        );
+        let reply = rpc(&mut client, 1, mnt, &Opaque::borrowed(b"/")).await;
+        let mount::mountres3::Ok(mounted) =
+            mount::mountres3::unpack(&mut reply.as_slice()).unwrap().0
+        else {
+            panic!("mount refused");
+        };
+        let root = nfs_fh3 {
+            data: mounted.fhandle.0,
+        };
+
+        let views = || adapter.views.load(Relaxed);
+        let nfs = |proc: NFS_PROGRAM| (nfs3::PROGRAM, nfs3::VERSION, proc as u32);
+
+        let before = views();
+        let lookup = LOOKUP3args {
+            what: diropargs3 {
+                dir: root.clone(),
+                name: b"fixture".as_slice().into(),
+            },
+        };
+        let reply = rpc(&mut client, 2, nfs(NFS_PROGRAM::NFSPROC3_LOOKUP), &lookup).await;
+        let (LOOKUP3res::Ok(_), _) = LOOKUP3res::unpack(&mut reply.as_slice()).unwrap() else {
+            panic!("lookup failed");
+        };
+        assert_eq!(views() - before, 1, "LOOKUP");
+
+        let before = views();
+        let readdir = READDIRPLUS3args {
+            dir: root,
+            cookie: 0,
+            cookieverf: cookieverf3([0; 8]),
+            dircount: 4096,
+            maxcount: 65536,
+        };
+        let reply = rpc(
+            &mut client,
+            3,
+            nfs(NFS_PROGRAM::NFSPROC3_READDIRPLUS),
+            &readdir,
+        )
+        .await;
+        let (READDIRPLUS3res::Ok(_), _) = READDIRPLUS3res::unpack(&mut reply.as_slice()).unwrap()
+        else {
+            panic!("readdirplus failed");
+        };
+        assert_eq!(views() - before, 1, "READDIRPLUS");
+
+        server.abort();
         adapter.shutdown();
         sessions.shutdown().await.unwrap();
     }

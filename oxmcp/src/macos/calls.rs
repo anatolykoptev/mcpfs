@@ -9,7 +9,7 @@ use oxmcp_ioctl::lookup::{
     WAIT_HOLD,
 };
 use oxmcp_ioctl::{ByteBudget, ProtocolError};
-use oxmcp_vfs::Vfs;
+use oxmcp_vfs::{Vfs, View};
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub const DIRECTORY_ID: u64 = 1 << 62;
@@ -137,6 +137,7 @@ impl Calls {
     pub async fn command(
         &self,
         vfs: &Arc<Vfs>,
+        view: &Arc<View>,
         id: u64,
         command: Command,
     ) -> Result<u64, nfsstat3> {
@@ -182,10 +183,11 @@ impl Calls {
                 state.cancel = Some(cancel);
                 let session = session.clone();
                 let vfs = vfs.clone();
+                let view = view.clone();
                 let budget = self.budget.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
-                    let packet = invoke(vfs, session.ino, input, budget, cancelled).await;
+                    let packet = invoke(vfs, view, session.ino, input, budget, cancelled).await;
                     let mut state = session.state.lock().unwrap();
                     state.cancel.take();
                     if !state.closed {
@@ -269,6 +271,7 @@ impl Calls {
 
 async fn invoke(
     vfs: Arc<Vfs>,
+    view: Arc<View>,
     ino: u64,
     input: Arguments,
     budget: ByteBudget,
@@ -286,13 +289,14 @@ async fn invoke(
     let Ok(opened) = (tokio::select! {
         biased;
         _ = &mut cancelled => return Packet::error(UNAVAILABLE),
-        opened = vfs.open(ino) => opened,
+        opened = vfs.open(&view, ino) => opened,
     }) else {
         return Packet::error(UNAVAILABLE);
     };
     let fh = opened.fh;
     let result = vfs
         .invoke_cancellable_into(
+            &view,
             ino,
             fh,
             arguments,

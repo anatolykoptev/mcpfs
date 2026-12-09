@@ -1,4 +1,5 @@
 // Modified in OxMCP.
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -6,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use oxmcp_ioctl::windows::{ControlError, OpenControl};
 use oxmcp_ioctl::{ByteBudget, ProtocolError};
-use oxmcp_vfs::{Attr, FileKind, FsError, InodeKind, ROOT, Vfs};
+use oxmcp_vfs::{Attr, FileKind, FsError, InodeKind, ROOT, Vfs, View};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, watch};
 use windows::Win32::Foundation::{
@@ -34,6 +35,29 @@ use winfsp::{FspError, Result, U16CStr};
 use crate::mount::Shutdown;
 
 pub const DISPATCHER_THREADS: u32 = 16;
+thread_local! {
+    /// The view of the `get_security_by_name` request running on this thread. WinFsp calls the
+    /// reparse-point probe back on the same thread while that request is in progress, so the probe
+    /// and the metadata path that follows it answer from one view.
+    static SECURITY_VIEW: RefCell<Option<Arc<View>>> = const { RefCell::new(None) };
+}
+
+/// Publishes a request's view to the nested reparse probe for as long as it lives.
+struct SecurityView;
+
+impl SecurityView {
+    fn enter(view: &Arc<View>) -> Self {
+        SECURITY_VIEW.with(|slot| *slot.borrow_mut() = Some(view.clone()));
+        Self
+    }
+}
+
+impl Drop for SecurityView {
+    fn drop(&mut self) {
+        SECURITY_VIEW.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
 const RESOURCE_SLOTS: usize = 6;
 const WAIT_SLOTS: usize = 6;
 const PARSE_SLOTS: usize = 4;
@@ -159,7 +183,7 @@ impl Mount {
         }
     }
 
-    fn resolve(&self, name: &U16CStr, mut published: impl FnMut(&str)) -> Result<u64> {
+    fn resolve(&self, view: &View, name: &U16CStr, mut published: impl FnMut(&str)) -> Result<u64> {
         let name = name.to_string().map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
         let path = name
             .strip_prefix('\\')
@@ -168,14 +192,13 @@ impl Mount {
         if !path.is_empty() {
             let mut components = path.split('\\').peekable();
             while let Some(component) = components.next() {
-                let (spelling, child) =
-                    self.vfs.lookup_windows(ino, component).map_err(|error| {
-                        if error == FsError::NotFound && components.peek().is_some() {
-                            STATUS_OBJECT_PATH_NOT_FOUND
-                        } else {
-                            fs_status(error)
-                        }
-                    })?;
+                let (spelling, child) = view.lookup_windows(ino, component).map_err(|error| {
+                    if error == FsError::NotFound && components.peek().is_some() {
+                        STATUS_OBJECT_PATH_NOT_FOUND
+                    } else {
+                        fs_status(error)
+                    }
+                })?;
                 published(spelling);
                 ino = child;
             }
@@ -199,9 +222,11 @@ impl Mount {
         Ok(self.security.len() as u64)
     }
 
-    fn open_data(&self, ino: u64, executable: bool) -> Result<u64> {
+    fn open_data(&self, view: &View, ino: u64, executable: bool) -> Result<u64> {
         let opened = if executable {
-            self.runtime.block_on(self.vfs.open(ino)).map_err(fs_error)
+            self.runtime
+                .block_on(self.vfs.open(view, ino))
+                .map_err(fs_error)
         } else {
             // An overloaded dispatcher must still be able to handle metadata and close requests.
             let _slot = self
@@ -215,16 +240,16 @@ impl Mount {
                     _ = closing.wait_for(|closing| *closing) => {
                         Err(STATUS_CANCELLED.into())
                     }
-                    opened = self.vfs.open(ino) => opened.map_err(fs_error),
+                    opened = self.vfs.open(view, ino) => opened.map_err(fs_error),
                 }
             })
         };
         Ok(opened?.fh)
     }
 
-    fn file_info(&self, ino: u64, fh: Option<u64>) -> Result<FileInfo> {
-        let mut info = file_info(self.vfs.attr(ino, fh).map_err(fs_error)?);
-        match self.vfs.inode_kind(ino).map_err(fs_error)? {
+    fn file_info(&self, view: &View, ino: u64, fh: Option<u64>) -> Result<FileInfo> {
+        let mut info = file_info(self.vfs.attr(view, ino, fh).map_err(fs_error)?);
+        match view.inode_kind(ino).map_err(fs_error)? {
             InodeKind::Tool | InodeKind::Search => {
                 info.file_attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
                 info.reparse_tag = IO_REPARSE_TAG_SYMLINK;
@@ -266,12 +291,15 @@ impl FileSystemContext for Mount {
         output: Option<&mut [c_void]>,
         resolve_reparse: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
+        let view = self.vfs.view();
+        let probe = SecurityView::enter(&view);
         if let Some(security) = resolve_reparse(name) {
             return Ok(security);
         }
-        let ino = self.resolve(name, |_| {})?;
+        drop(probe);
+        let ino = self.resolve(&view, name, |_| {})?;
         Ok(FileSecurity {
-            attributes: self.file_info(ino, None)?.file_attributes,
+            attributes: self.file_info(&view, ino, None)?.file_attributes,
             reparse: false,
             sz_security_descriptor: self.copy_security(output)?,
         })
@@ -290,9 +318,13 @@ impl FileSystemContext for Mount {
         if is_directory {
             return Err(STATUS_NOT_A_REPARSE_POINT.into());
         }
-        let ino = self.resolve(name, |_| {})?;
+        // Inside `get_security_by_name` the probe shares that request's view.
+        let view = SECURITY_VIEW
+            .with(|slot| slot.borrow().clone())
+            .unwrap_or_else(|| self.vfs.view());
+        let ino = self.resolve(&view, name, |_| {})?;
         if !matches!(
-            self.vfs.inode_kind(ino).map_err(fs_error)?,
+            view.inode_kind(ino).map_err(fs_error)?,
             InodeKind::Tool | InodeKind::Search
         ) {
             return Err(STATUS_NOT_A_REPARSE_POINT.into());
@@ -321,14 +353,15 @@ impl FileSystemContext for Mount {
             return Err(STATUS_MEDIA_WRITE_PROTECTED.into());
         }
         let mut canonical = Vec::new();
-        let ino = self.resolve(name, |component| {
+        let view = self.vfs.view();
+        let ino = self.resolve(&view, name, |component| {
             canonical.push(b'\\' as u16);
             canonical.extend(component.encode_utf16());
         })?;
         if canonical.is_empty() {
             canonical.push(b'\\' as u16);
         }
-        let kind = self.vfs.inode_kind(ino).map_err(fs_error)?;
+        let kind = view.inode_kind(ino).map_err(fs_error)?;
         let directory = kind == InodeKind::Directory;
         if directory && options & FILE_NON_DIRECTORY_FILE != 0 {
             return Err(STATUS_FILE_IS_A_DIRECTORY.into());
@@ -344,11 +377,12 @@ impl FileSystemContext for Mount {
         };
         if !directory && access & (FILE_READ_DATA | FILE_EXECUTE) != 0 {
             let executable = matches!(kind, InodeKind::Tool | InodeKind::Search);
-            let fh = self.open_data(ino, executable)?;
+            let fh = self.open_data(&view, ino, executable)?;
             open.fh = Some(fh);
             if executable {
                 let control = OpenControl::new(
                     self.vfs.clone(),
+                    &view,
                     ino,
                     fh,
                     self.runtime.clone(),
@@ -372,7 +406,7 @@ impl FileSystemContext for Mount {
             }
         }
 
-        match self.file_info(ino, open.fh) {
+        match self.file_info(&view, ino, open.fh) {
             Ok(info) => *out.as_mut() = info,
             Err(error) => {
                 self.release(open);
@@ -479,7 +513,7 @@ impl FileSystemContext for Mount {
         let fh = open.fh.ok_or(STATUS_INVALID_HANDLE)?;
         let bytes = self
             .vfs
-            .read(open.ino, fh, offset, output.len() as u32)
+            .read(&self.vfs.view(), open.ino, fh, offset, output.len() as u32)
             .map_err(fs_error)?;
         let bytes = bytes.as_ref();
         if bytes.is_empty() {
@@ -490,7 +524,7 @@ impl FileSystemContext for Mount {
     }
 
     fn get_file_info(&self, open: &OpenFile, out: &mut FileInfo) -> Result<()> {
-        *out = self.file_info(open.ino, open.fh)?;
+        *out = self.file_info(&self.vfs.view(), open.ino, open.fh)?;
         Ok(())
     }
 
@@ -501,10 +535,10 @@ impl FileSystemContext for Mount {
         marker: DirMarker<'_>,
         output: &mut [u8],
     ) -> Result<u32> {
+        let view = self.vfs.view();
         let start = if let Some(marker) = marker.inner_as_cstr() {
             let name = marker.to_string().map_err(|_| STATUS_INVALID_PARAMETER)?;
-            self.vfs
-                .readdir(open.ino, 0)
+            view.readdir(open.ino, 0)
                 .map_err(fs_error)?
                 .find(|entry| entry.name.eq_ignore_ascii_case(&name))
                 .ok_or(STATUS_INVALID_PARAMETER)?
@@ -516,10 +550,10 @@ impl FileSystemContext for Mount {
             0
         };
         let mut written = 0;
-        for entry in self.vfs.readdir(open.ino, start).map_err(fs_error)? {
+        for entry in view.readdir(open.ino, start).map_err(fs_error)? {
             let mut info = DirInfo::<255>::new();
             info.set_name(entry.name)?;
-            *info.file_info_mut() = self.file_info(entry.ino, None)?;
+            *info.file_info_mut() = self.file_info(&view, entry.ino, None)?;
             if !info.append_to_buffer(output, &mut written) {
                 return Ok(written);
             }

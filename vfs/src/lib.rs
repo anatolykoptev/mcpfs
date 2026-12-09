@@ -6,6 +6,7 @@ mod catalog_result;
 mod credential;
 mod helper_process;
 mod http;
+mod live;
 mod mcp;
 mod policy;
 mod search;
@@ -31,8 +32,9 @@ use serde_json::{Map, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::cache::{Cache, FetchTime};
-use crate::tree::{Kind, MIME, Node, Tree};
+use crate::tree::{Kind, MIME, Node};
 
+pub use live::View;
 pub use search::{run as search_script, run_index as search_index};
 pub use session::{Server, Sessions, parse_mount, take_token_env};
 pub use tool::{Descriptor, SearchRow, input as tool_input};
@@ -360,7 +362,7 @@ impl Drop for InvalidateAfterTool<'_> {
 
 /// A frozen MCP namespace with live clients, cached resource reads and open handles.
 pub struct Vfs {
-    tree: Tree,
+    view: Arc<View>,
     backends: Vec<Backend>,
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
@@ -437,7 +439,7 @@ impl Vfs {
             })
             .collect();
         let vfs = Self {
-            tree,
+            view: Arc::new(View::new(tree)),
             backends,
             handles: Mutex::default(),
             open_budget,
@@ -448,44 +450,39 @@ impl Vfs {
         Ok(Some((Arc::new(vfs), sessions)))
     }
 
-    fn node(&self, ino: u64) -> Result<&Node, FsError> {
-        self.tree.node(ino).ok_or(FsError::NotFound)
+    /// The catalog as of now. An adapter takes it once per kernel request.
+    pub fn view(&self) -> Arc<View> {
+        self.view.clone()
     }
 
     /// Return the server's request timeout for content fetched over MCP.
     #[cfg(target_os = "macos")]
-    pub fn fetch_request_timeout(&self, ino: u64) -> Result<Option<Duration>, FsError> {
-        let node = self.node(ino)?;
+    pub fn fetch_request_timeout(
+        &self,
+        view: &View,
+        ino: u64,
+    ) -> Result<Option<Duration>, FsError> {
+        let node = view.node(ino)?;
         Ok(matches!(node.entry.kind, Kind::Resource(_))
             .then(|| self.backends[node.server].request_timeout))
     }
 
-    pub fn lookup(&self, parent: u64, name: &OsStr) -> Result<Attr, FsError> {
-        let dir = self.node(parent)?;
+    pub fn lookup(&self, view: &View, parent: u64, name: &OsStr) -> Result<Attr, FsError> {
+        let dir = view.node(parent)?;
         if FileKind::of(dir) != FileKind::Directory {
             return Err(FsError::NotDirectory);
         }
         let ino = match name.to_str() {
             Some(".") => parent,
             Some("..") => dir.parent,
-            Some(name) => self.tree.child(dir, name).ok_or(FsError::NotFound)?,
+            Some(name) => view.child(dir, name).ok_or(FsError::NotFound)?,
             None => return Err(FsError::NotFound),
         };
-        self.attr(ino, None)
+        self.attr(view, ino, None)
     }
 
-    /// Resolve a component and return the spelling published by the Windows mount.
-    #[cfg(windows)]
-    pub fn lookup_windows(&self, parent: u64, name: &str) -> Result<(&str, u64), FsError> {
-        let dir = self.node(parent)?;
-        if FileKind::of(dir) != FileKind::Directory {
-            return Err(FsError::NotDirectory);
-        }
-        Tree::windows_child(dir, name).ok_or(FsError::NotFound)
-    }
-
-    pub fn attr(&self, ino: u64, fh: Option<u64>) -> Result<Attr, FsError> {
-        let node = self.node(ino)?;
+    pub fn attr(&self, view: &View, ino: u64, fh: Option<u64>) -> Result<Attr, FsError> {
+        let node = view.node(ino)?;
         let (perm, size, modified) = match &node.entry.kind {
             Kind::Directory => (0o500, 0, self.mounted),
             Kind::Tool(tool) => (0o500, tool.executable.image.len() as u64, self.mounted),
@@ -517,35 +514,8 @@ impl Vfs {
         })
     }
 
-    pub fn readdir(
-        &self,
-        ino: u64,
-        offset: usize,
-    ) -> Result<impl Iterator<Item = DirEntry<'_>>, FsError> {
-        let dir = self.node(ino)?;
-        if FileKind::of(dir) != FileKind::Directory {
-            return Err(FsError::NotDirectory);
-        }
-        Ok([(".", ino), ("..", dir.parent)]
-            .into_iter()
-            .skip(offset)
-            .chain(
-                dir.children
-                    .iter()
-                    .skip(offset.saturating_sub(2))
-                    .map(|(name, child)| (name.as_str(), *child)),
-            )
-            .enumerate()
-            .map(move |(index, (name, ino))| DirEntry {
-                name,
-                ino,
-                kind: FileKind::of(self.tree.node(ino).unwrap()),
-                next_offset: offset + index + 1,
-            }))
-    }
-
-    pub async fn open(&self, ino: u64) -> Result<Opened, FsError> {
-        let node = self.node(ino)?;
+    pub async fn open(&self, view: &View, ino: u64) -> Result<Opened, FsError> {
+        let node = view.node(ino)?;
         if matches!(node.entry.kind, Kind::Directory) {
             return Err(FsError::IsDirectory);
         }
@@ -623,7 +593,14 @@ impl Vfs {
         Ok(Opened { fh, immutable })
     }
 
-    pub fn read(&self, ino: u64, fh: u64, offset: u64, size: u32) -> Result<ReadBytes, FsError> {
+    pub fn read(
+        &self,
+        _view: &View,
+        ino: u64,
+        fh: u64,
+        offset: u64,
+        size: u32,
+    ) -> Result<ReadBytes, FsError> {
         let file = self
             .handles
             .lock()
@@ -659,8 +636,13 @@ impl Vfs {
         drop(open);
     }
 
-    pub fn getxattr(&self, ino: u64, name: &OsStr) -> Result<Cow<'_, [u8]>, FsError> {
-        let node = self.node(ino)?;
+    pub fn getxattr<'v>(
+        &self,
+        view: &'v View,
+        ino: u64,
+        name: &OsStr,
+    ) -> Result<Cow<'v, [u8]>, FsError> {
+        let node = view.node(ino)?;
         if name == MIME
             && let Some(mime) = self
                 .handles
@@ -678,8 +660,8 @@ impl Vfs {
             .ok_or(FsError::NoAttribute)
     }
 
-    pub fn listxattr(&self, ino: u64) -> Result<Vec<&'static str>, FsError> {
-        let node = self.node(ino)?;
+    pub fn listxattr(&self, view: &View, ino: u64) -> Result<Vec<&'static str>, FsError> {
+        let node = view.node(ino)?;
         let mut names: Vec<_> = node.entry.attrs.keys().copied().collect();
         if !node.entry.attrs.contains_key(MIME)
             && self
@@ -695,21 +677,9 @@ impl Vfs {
         Ok(names)
     }
 
-    /// Identify an inode without opening it or sending an MCP request.
-    pub fn inode_kind(&self, ino: u64) -> Result<InodeKind, FsError> {
-        let entry = &self.node(ino)?.entry;
-        Ok(match entry.kind {
-            Kind::Directory => InodeKind::Directory,
-            Kind::Tool(_) => InodeKind::Tool,
-            Kind::Search(_) => InodeKind::Search,
-            Kind::Resource(_) if self.tree.is_windows_skill_file(ino) => InodeKind::SkillFile,
-            Kind::Resource(_) => InodeKind::Resource,
-        })
-    }
-
     /// Return the immutable descriptor of an open executable tool or search file.
-    pub fn open_descriptor(&self, ino: u64, fh: u64) -> Result<Arc<[u8]>, FsError> {
-        let executable = match &self.node(ino)?.entry.kind {
+    pub fn open_descriptor(&self, view: &View, ino: u64, fh: u64) -> Result<Arc<[u8]>, FsError> {
+        let executable = match &view.node(ino)?.entry.kind {
             Kind::Tool(tool) => &tool.executable,
             Kind::Search(executable) => executable,
             _ => return Err(FsError::NotTool),
@@ -721,10 +691,10 @@ impl Vfs {
         executable.descriptor.clone().ok_or(FsError::NotTool)
     }
 
-    pub fn validate_tool(&self, ino: u64, fh: u64) -> Result<(), FsError> {
+    pub fn validate_tool(&self, view: &View, ino: u64, fh: u64) -> Result<(), FsError> {
         if !matches!(
-            self.tree.node(ino).map(|node| &node.entry.kind),
-            Some(Kind::Tool(_))
+            view.node(ino).map(|node| &node.entry.kind),
+            Ok(Kind::Tool(_))
         ) {
             return Err(FsError::NotTool);
         }
@@ -737,29 +707,33 @@ impl Vfs {
 
     pub async fn invoke(
         &self,
+        view: &View,
         ino: u64,
         fh: u64,
         arguments: Map<String, Value>,
     ) -> Result<ToolOutput, FsError> {
-        self.invoke_output(ino, fh, arguments, None).await
+        self.invoke_output(view, ino, fh, arguments, None).await
     }
 
     /// Invoke an open tool and send MCP cancellation when the adapter closes its handle.
     pub async fn invoke_cancellable(
         &self,
+        view: &View,
         ino: u64,
         fh: u64,
         arguments: Map<String, Value>,
         cancelled: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<ToolOutput, FsError> {
-        self.invoke_output(ino, fh, arguments, Some(cancelled))
+        self.invoke_output(view, ino, fh, arguments, Some(cancelled))
             .await
     }
 
     /// Serialize the result into the supplied writer. The argument reservation
     /// follows the transport's request until the transport drops it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn invoke_cancellable_into<W: Write + Send + 'static>(
         &self,
+        view: &View,
         ino: u64,
         fh: u64,
         arguments: Map<String, Value>,
@@ -767,13 +741,22 @@ impl Vfs {
         reservation: Option<OwnedSemaphorePermit>,
         writer: W,
     ) -> Result<(W, Result<ToolStatus, serde_json::Error>), FsError> {
-        self.invoke_inner(ino, fh, arguments, Some(cancelled), reservation, writer)
-            .await?
-            .map_err(|_| FsError::Io)
+        self.invoke_inner(
+            view,
+            ino,
+            fh,
+            arguments,
+            Some(cancelled),
+            reservation,
+            writer,
+        )
+        .await?
+        .map_err(|_| FsError::Io)
     }
 
     async fn invoke_output(
         &self,
+        view: &View,
         ino: u64,
         fh: u64,
         arguments: Map<String, Value>,
@@ -783,6 +766,7 @@ impl Vfs {
         const INITIAL_OUTPUT_CAPACITY: usize = 128;
         let error = match self
             .invoke_inner(
+                view,
                 ino,
                 fh,
                 arguments,
@@ -804,8 +788,10 @@ impl Vfs {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_inner<W: Write + Send + 'static>(
         &self,
+        view: &View,
         ino: u64,
         fh: u64,
         arguments: Map<String, Value>,
@@ -813,8 +799,8 @@ impl Vfs {
         reservation: Option<OwnedSemaphorePermit>,
         mut writer: W,
     ) -> Result<Result<mcp::WrittenToolOutput<W>, tokio::task::JoinError>, FsError> {
-        self.validate_tool(ino, fh)?;
-        let node = self.node(ino)?;
+        self.validate_tool(view, ino, fh)?;
+        let node = view.node(ino)?;
         let Kind::Tool(tool) = &node.entry.kind else {
             return Err(FsError::NotTool);
         };
@@ -937,8 +923,9 @@ mod tests {
     }
 
     async fn read_all(vfs: &Vfs, ino: u64) -> Vec<u8> {
-        let opened = vfs.open(ino).await.unwrap();
-        let bytes = vfs.read(ino, opened.fh, 0, u32::MAX).unwrap();
+        let view = vfs.view();
+        let opened = vfs.open(&view, ino).await.unwrap();
+        let bytes = vfs.read(&view, ino, opened.fh, 0, u32::MAX).unwrap();
         bytes.as_ref().to_vec()
     }
 
@@ -949,14 +936,15 @@ mod tests {
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();
-        let tools = vfs.lookup(ROOT, OsStr::new("tools")).unwrap().ino;
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
         for name in ["rpc_error", "lookup"] {
             assert_eq!(
-                vfs.lookup(tools, OsStr::new(name)).err(),
+                vfs.lookup(&view, tools, OsStr::new(name)).err(),
                 Some(FsError::NotFound)
             );
         }
-        let listed: Vec<_> = vfs
+        let listed: Vec<_> = view
             .readdir(tools, 0)
             .unwrap()
             .map(|entry| entry.name.to_owned())
@@ -967,12 +955,18 @@ mod tests {
         );
         // Invocation resolves an inode to its tool, and an excluded tool has no inode.
         // The kept tools still work end to end through the same path.
-        let kept = vfs.lookup(tools, OsStr::new("do_stuff")).unwrap().ino;
-        let opened = vfs.open(kept).await.unwrap();
-        let output = vfs.invoke(kept, opened.fh, Map::new()).await.unwrap();
+        let kept = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        let opened = vfs.open(&view, kept).await.unwrap();
+        let output = vfs
+            .invoke(&view, kept, opened.fh, Map::new())
+            .await
+            .unwrap();
         assert_ne!(output.status, ToolStatus::Error);
         // The search index is built from the same tree, so it cannot advertise them either.
-        let search = vfs.lookup(ROOT, OsStr::new("search")).unwrap().ino;
+        let search = vfs.lookup(&view, ROOT, OsStr::new("search")).unwrap().ino;
         let script = String::from_utf8(read_all(&vfs, search).await).unwrap();
         assert!(script.contains("do_stuff"));
         assert!(
