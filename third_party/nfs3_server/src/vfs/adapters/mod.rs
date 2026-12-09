@@ -39,6 +39,13 @@ where
         self.0.authorize(auth)
     }
 
+    fn scope_request<F>(&self, request: F) -> impl Future<Output = F::Output> + Send
+    where
+        F: Future + Send,
+    {
+        self.0.scope_request(request)
+    }
+
     fn root_dir(&self) -> Self::Handle {
         self.0.root_dir()
     }

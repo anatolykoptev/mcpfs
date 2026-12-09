@@ -1,4 +1,5 @@
 // Modified in OxMCP.
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -34,6 +35,29 @@ use winfsp::{FspError, Result, U16CStr};
 use crate::mount::Shutdown;
 
 pub const DISPATCHER_THREADS: u32 = 16;
+thread_local! {
+    /// The view of the `get_security_by_name` request running on this thread. WinFsp calls the
+    /// reparse-point probe back on the same thread while that request is in progress, so the probe
+    /// and the metadata path that follows it answer from one view.
+    static SECURITY_VIEW: RefCell<Option<Arc<View>>> = const { RefCell::new(None) };
+}
+
+/// Publishes a request's view to the nested reparse probe for as long as it lives.
+struct SecurityView;
+
+impl SecurityView {
+    fn enter(view: &Arc<View>) -> Self {
+        SECURITY_VIEW.with(|slot| *slot.borrow_mut() = Some(view.clone()));
+        Self
+    }
+}
+
+impl Drop for SecurityView {
+    fn drop(&mut self) {
+        SECURITY_VIEW.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
 const RESOURCE_SLOTS: usize = 6;
 const WAIT_SLOTS: usize = 6;
 const PARSE_SLOTS: usize = 4;
@@ -267,10 +291,12 @@ impl FileSystemContext for Mount {
         output: Option<&mut [c_void]>,
         resolve_reparse: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
+        let view = self.vfs.view();
+        let probe = SecurityView::enter(&view);
         if let Some(security) = resolve_reparse(name) {
             return Ok(security);
         }
-        let view = self.vfs.view();
+        drop(probe);
         let ino = self.resolve(&view, name, |_| {})?;
         Ok(FileSecurity {
             attributes: self.file_info(&view, ino, None)?.file_attributes,
@@ -292,7 +318,10 @@ impl FileSystemContext for Mount {
         if is_directory {
             return Err(STATUS_NOT_A_REPARSE_POINT.into());
         }
-        let view = self.vfs.view();
+        // Inside `get_security_by_name` the probe shares that request's view.
+        let view = SECURITY_VIEW
+            .with(|slot| slot.borrow().clone())
+            .unwrap_or_else(|| self.vfs.view());
         let ino = self.resolve(&view, name, |_| {})?;
         if !matches!(
             view.inode_kind(ino).map_err(fs_error)?,

@@ -33,6 +33,14 @@ const FETCH_WINDOW: Duration = Duration::from_secs(34);
 const RETRY_GRACE: Duration = Duration::from_secs(16 + 2);
 const MAX_READ: u32 = 1024 * 1024;
 
+tokio::task_local! {
+    /// The catalog snapshot of the NFS call being served. `NfsAdapter::scope_request` sets it
+    /// around the whole call, so the parent `getattr`, the `lookup` and the child `getattr` of
+    /// one LOOKUP, or the directory `getattr` and the entries of one READDIRPLUS, answer from
+    /// one view.
+    static REQUEST_VIEW: Arc<View>;
+}
+
 struct Snapshot {
     vfs: Arc<Vfs>,
     ino: u64,
@@ -281,6 +289,10 @@ pub struct Adapter {
     fetches: FetchQueue,
     snapshot_waiters: Semaphore,
     stopping: watch::Sender<bool>,
+    /// How many times the adapter has taken a view from the `Vfs`: the guard behind the
+    /// one-view-per-request tests.
+    #[cfg(test)]
+    views: std::sync::atomic::AtomicUsize,
 }
 
 impl Adapter {
@@ -304,7 +316,26 @@ impl Adapter {
             fetches: FetchQueue::new(FETCH_SLOTS, FETCH_QUEUE),
             snapshot_waiters: Semaphore::new(SNAPSHOT_WAITERS),
             stopping: watch::channel(false).0,
+            #[cfg(test)]
+            views: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Take a view from the `Vfs`. Everything that does so goes through here, so a test can
+    /// count what a request costs.
+    fn take_view(&self) -> Arc<View> {
+        #[cfg(test)]
+        self.views
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.vfs.view()
+    }
+
+    /// The view of the NFS call being served; a call made outside `scope_request` (the direct
+    /// calls of the tests) takes its own.
+    fn request_view(&self) -> Arc<View> {
+        REQUEST_VIEW
+            .try_with(Arc::clone)
+            .unwrap_or_else(|_| self.take_view())
     }
 
     pub fn expire(&self) {
@@ -511,7 +542,7 @@ impl Adapter {
     }
 
     async fn lookup_id(&self, dir: u64, name: &[u8]) -> Result<u64, nfsstat3> {
-        let view = self.vfs.view();
+        let view = self.request_view();
         if dir < DIRECTORY_ID {
             return if dir == ROOT && name == DIRECTORY.as_bytes() {
                 Ok(DIRECTORY_ID)
@@ -553,7 +584,7 @@ impl Adapter {
         offset: u64,
         count: u32,
     ) -> Result<(post_op_attr, Vec<u8>, bool), nfsstat3> {
-        let view = self.vfs.view();
+        let view = self.request_view();
         let count = count.min(MAX_READ);
         let (attr, bytes, include_attr) = if id < DIRECTORY_ID {
             let entry = self.ids.entry(id)?;
@@ -607,6 +638,13 @@ impl NfsReadFileSystem for NfsAdapter {
         ROOT.into()
     }
 
+    fn scope_request<F>(&self, request: F) -> impl Future<Output = F::Output> + Send
+    where
+        F: Future + Send,
+    {
+        REQUEST_VIEW.scope(self.0.take_view(), request)
+    }
+
     fn authorize(&self, auth: Option<&auth_unix>) -> bool {
         auth.is_some_and(|auth| auth.uid == self.0.uid || auth.uid == 0)
     }
@@ -626,7 +664,7 @@ impl NfsReadFileSystem for NfsAdapter {
         let id = handle.as_u64();
         let fs = &self.0;
         if id < DIRECTORY_ID {
-            let view = fs.vfs.view();
+            let view = fs.request_view();
             let ino = fs.ids.entry(id)?.ino;
             let snapshot = if fs.is_resource(&view, ino)? {
                 Some(fs.snapshot(&view, ino, false).await?.snapshot.fh)
@@ -690,7 +728,7 @@ impl NfsReadFileSystem for NfsAdapter {
         };
         Ok(Entries {
             adapter: &self.0,
-            view: self.0.vfs.view(),
+            view: self.0.request_view(),
             children,
         })
     }
@@ -827,6 +865,141 @@ mod tests {
             assert!(bytes.starts_with(b"#!/bin/bash\n"));
             assert!(eof);
         }
+        adapter.shutdown();
+        sessions.shutdown().await.unwrap();
+    }
+
+    /// One NFS RPC over an in-memory stream to the real server loop, so the call goes through the
+    /// vendored dispatch that establishes the per-call view.
+    async fn rpc(
+        client: &mut tokio::io::DuplexStream,
+        xid: u32,
+        program: (u32, u32, u32),
+        args: &impl nfs3_server::nfs3_types::xdr_codec::Pack,
+    ) -> Vec<u8> {
+        use nfs3_server::nfs3_types::rpc::fragment_header;
+        use nfs3_server::nfs3_types::xdr_codec::Pack;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut body = Vec::new();
+        // AUTH_UNIX as the mounting user (the adapter refuses other credentials), then a null verifier.
+        // SAFETY: this getter takes no arguments.
+        let uid = unsafe { libc::geteuid() };
+        let credential = [1, 20, 0, 0, uid, 0, 0, 0, 0];
+        for word in [xid, 0, 2, program.0, program.1, program.2]
+            .into_iter()
+            .chain(credential)
+        {
+            word.pack(&mut body).unwrap();
+        }
+        args.pack(&mut body).unwrap();
+        let mut frame = fragment_header::new(u32::try_from(body.len()).unwrap(), true)
+            .into_xdr_buf()
+            .to_vec();
+        frame.extend(body);
+        client.write_all(&frame).await.unwrap();
+        let mut header = [0; 4];
+        client.read_exact(&mut header).await.unwrap();
+        let mut reply = vec![0; (u32::from_be_bytes(header) & 0x7fff_ffff) as usize];
+        client.read_exact(&mut reply).await.unwrap();
+        // Skip the accepted-reply header: xid, REPLY, MSG_ACCEPTED, verifier flavor and length,
+        // SUCCESS.
+        reply.split_off(24)
+    }
+
+    /// Every NFS call takes exactly one view from the `Vfs`: LOOKUP (parent `getattr`, `lookup`,
+    /// child `getattr`) and READDIRPLUS (directory `getattr`, then the entries) answer from one.
+    #[tokio::test]
+    async fn an_nfs_call_takes_one_view() {
+        use nfs3_server::nfs3_types::mount;
+        use nfs3_server::nfs3_types::nfs3::{
+            self, LOOKUP3args, LOOKUP3res, NFS_PROGRAM, READDIRPLUS3args, READDIRPLUS3res,
+            cookieverf3, diropargs3, nfs_fh3,
+        };
+        use nfs3_server::nfs3_types::xdr_codec::{Opaque, Unpack};
+        use nfs3_server::stream::NfsStreamServer;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let mut args = [
+            "/mount",
+            "--server",
+            "fixture",
+            "stdio://",
+            "--command",
+            "python3",
+        ]
+        .map(std::ffi::OsString::from)
+        .to_vec();
+        args.push(fixture.into());
+        let (_, servers, _) = oxmcp_vfs::parse_mount(&args).unwrap();
+        let (vfs, sessions) =
+            Vfs::connect(servers, oxmcp_vfs::MountOptions::posix("oxmcp-tool"), None)
+                .await
+                .unwrap();
+        let adapter = Arc::new(Adapter::new(vfs).unwrap());
+        let (mut client, stream) = tokio::io::duplex(1 << 20);
+        let served = adapter.clone();
+        let server = tokio::spawn(async move {
+            let _ = NfsStreamServer::read_only(NfsAdapter(served))
+                .serve(stream)
+                .await;
+        });
+
+        let mnt = (
+            mount::PROGRAM,
+            mount::VERSION,
+            mount::MOUNT_PROGRAM::MOUNTPROC3_MNT as u32,
+        );
+        let reply = rpc(&mut client, 1, mnt, &Opaque::borrowed(b"/")).await;
+        let mount::mountres3::Ok(mounted) =
+            mount::mountres3::unpack(&mut reply.as_slice()).unwrap().0
+        else {
+            panic!("mount refused");
+        };
+        let root = nfs_fh3 {
+            data: mounted.fhandle.0,
+        };
+
+        let views = || adapter.views.load(Relaxed);
+        let nfs = |proc: NFS_PROGRAM| (nfs3::PROGRAM, nfs3::VERSION, proc as u32);
+
+        let before = views();
+        let lookup = LOOKUP3args {
+            what: diropargs3 {
+                dir: root.clone(),
+                name: b"fixture".as_slice().into(),
+            },
+        };
+        let reply = rpc(&mut client, 2, nfs(NFS_PROGRAM::NFSPROC3_LOOKUP), &lookup).await;
+        let (LOOKUP3res::Ok(_), _) = LOOKUP3res::unpack(&mut reply.as_slice()).unwrap() else {
+            panic!("lookup failed");
+        };
+        assert_eq!(views() - before, 1, "LOOKUP");
+
+        let before = views();
+        let readdir = READDIRPLUS3args {
+            dir: root,
+            cookie: 0,
+            cookieverf: cookieverf3([0; 8]),
+            dircount: 4096,
+            maxcount: 65536,
+        };
+        let reply = rpc(
+            &mut client,
+            3,
+            nfs(NFS_PROGRAM::NFSPROC3_READDIRPLUS),
+            &readdir,
+        )
+        .await;
+        let (READDIRPLUS3res::Ok(_), _) = READDIRPLUS3res::unpack(&mut reply.as_slice()).unwrap()
+        else {
+            panic!("readdirplus failed");
+        };
+        assert_eq!(views() - before, 1, "READDIRPLUS");
+
+        server.abort();
         adapter.shutdown();
         sessions.shutdown().await.unwrap();
     }
