@@ -59,23 +59,17 @@ jobs:
           ref: ${{ needs.release-please.outputs.pr_branch }}
           persist-credentials: false
 
-      # The base revision's lock is the one that matches its manifest; fetching from it
-      # fills the registry cache so the offline update below can resolve the workspace.
-      - name: Checkout main to warm the registry cache
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: main
-          path: base
-          persist-credentials: false
-
       - name: Install Rust 1.100.1
         # dtolnay/rust-toolchain has no release tags beyond v1; pinned to master head 2026-11-15.
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.100.1
 
+      # Fill the registry cache from this branch's own lock. Without --locked, cargo only
+      # re-resolves the bumped workspace members and keeps every locked third-party version;
+      # the drift check below fails the job if anything else moved.
       - name: Fetch the locked dependencies
-        run: cargo fetch --locked --manifest-path base/Cargo.toml
+        run: cargo fetch
 
       # release-please bumps Cargo.toml only; the lock must follow or `--locked` builds fail.
       # --workspace --offline rewrites the workspace members' versions and nothing else:
