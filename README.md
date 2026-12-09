@@ -1,23 +1,23 @@
-# mcpmount
+# OxMCP
 
-mcpmount mounts MCP servers as a read-only folder. Each tool becomes a command that you can run from a shell, pipe into `jq` or call in a loop, so an agent reads only the part of a result it needs. Resources and skills are ordinary files that you open with normal tools.
+OxMCP mounts MCP servers as a read-only folder. Each tool becomes a command that you can run from a shell, pipe into `jq` or call in a loop, so an agent reads only the part of a result it needs. Resources and skills are ordinary files that you open with normal tools.
 
 On Windows it mounts natively through [WinFsp](https://winfsp.dev/), and tools are `.exe` files that run from PowerShell, cmd.exe and Git Bash. On macOS it mounts through the NFS client built into the system, without a kernel extension or administrator rights. On Linux it mounts with FUSE or serves a Linux guest over vhost-user virtio-fs.
 
-mcpmount started as a Windows port of [openai/mcpfs](https://github.com/openai/mcpfs) and keeps its Linux adapters, invocation ABI and crate names. It is an independent project. It is not affiliated with or endorsed by OpenAI. Changes to the shared code, which also affect Linux, are listed in [Changes from upstream](#changes-from-upstream). The sections after the roadmap are adapted from the upstream documentation, where `mcpfs` names the upstream crates and commands that mcpmount keeps.
+OxMCP is based on [Xopoko/mcpmount](https://github.com/Xopoko/mcpmount), which started as a Windows port of [openai/mcpfs](https://github.com/openai/mcpfs) and keeps its Linux adapters and invocation ABI. OxMCP renames the crates and binaries and is an independent project. It is not affiliated with or endorsed by OpenAI. Changes to the shared code, which also affect Linux, are listed in [Changes from upstream](#changes-from-upstream). The sections after the roadmap are adapted from the upstream documentation.
 
-**mcpmount is early software and is not production ready. Only use it with MCP servers you trust.** A tool on the read-only volume can still change data on the server. Use tool filters or `--policy-command` to limit which calls go through. Mounting a server processes its catalog immediately, before you open a file or run a tool. A slow or faulty server can delay startup for every server on the same mount.
+**OxMCP is early software and is not production ready. Only use it with MCP servers you trust.** A tool on the read-only volume can still change data on the server. Use tool filters or `--policy-command` to limit which calls go through. Mounting a server processes its catalog immediately, before you open a file or run a tool. A slow or faulty server can delay startup for every server on the same mount.
 
 ## Windows
 
-Install the [WinFsp 2.x runtime](https://winfsp.dev/rel/). Download the zip for Windows x64 from [Releases](../../releases), unpack it, and keep `mcpmount.exe` and `mcpfs.exe` in the same directory. The commands below use the paths of a source build; with a release, use the unpacked directory instead of `.\target\release`.
+Install the [WinFsp 2.x runtime](https://winfsp.dev/rel/). Download the zip for Windows x64 from [Releases](../../releases), unpack it, and keep `oxmcp.exe` and `oxmcp-tool.exe` in the same directory. The commands below use the paths of a source build; with a release, use the unpacked directory instead of `.\target\release`.
 
 To build from source, also install stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and LLVM. Build both executables and keep them in the same directory.
 
 ```powershell
 $env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
-cargo build --locked --release -p mcpmount -p mcpfs
-.\target\release\mcpmount.exe mount https://developers.openai.com/mcp M:
+cargo build --locked --release -p oxmcp -p oxmcp-tool
+.\target\release\oxmcp.exe mount https://developers.openai.com/mcp M:
 ```
 
 Use a free drive letter or a new directory inside an existing directory on NTFS. The volume is read-only and the mount runs in the foreground. Press Ctrl+C to unmount. Run tools from a second terminal in the same Windows session.
@@ -36,7 +36,7 @@ Use `CreateNoWindow` in PowerShell to run the mount in the background without op
 
 ```powershell
 $start = [Diagnostics.ProcessStartInfo]::new()
-$start.FileName = (Resolve-Path '.\target\release\mcpmount.exe').Path
+$start.FileName = (Resolve-Path '.\target\release\oxmcp.exe').Path
 $start.Arguments = 'mount stdio:// M: -- py -3.11 -X utf8 tests\mcp_server.py'
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
@@ -72,16 +72,16 @@ For positional JSON, PowerShell 7.3 and later with default settings accept `'{"f
 
 ## macOS
 
-mcpmount mounts through the NFS client built into macOS, so it needs no kernel extension, macFUSE or administrator rights. It needs macOS 26 or later and was tested on macOS 27 on Apple silicon. Download the zip for macOS arm64 from [Releases](../../releases) with `curl -LO`, unpack it, and keep `mcpmount` and `mcpfs` in the same directory. macOS refuses to run binaries from a zip downloaded with a browser until you run `xattr -d com.apple.quarantine mcpmount mcpfs`. The commands below use the paths of a source build.
+OxMCP mounts through the NFS client built into macOS, so it needs no kernel extension, macFUSE or administrator rights. It needs macOS 26 or later and was tested on macOS 27 on Apple silicon. Download the zip for macOS arm64 from [Releases](../../releases) with `curl -LO`, unpack it, and keep `oxmcp` and `oxmcp-tool` in the same directory. macOS refuses to run binaries from a zip downloaded with a browser until you run `xattr -d com.apple.quarantine oxmcp oxmcp-tool`. The commands below use the paths of a source build.
 
 To build from source, install the Xcode command line tools and stable Rust.
 
 ```bash
-cargo build --locked --release -p mcpmount -p mcpfs
-target/release/mcpmount mount https://developers.openai.com/mcp ~/openai-docs
+cargo build --locked --release -p oxmcp -p oxmcp-tool
+target/release/oxmcp mount https://developers.openai.com/mcp ~/openai-docs
 ```
 
-The mountpoint is an empty directory that you own, or a new directory that mcpmount creates and removes. The volume is read-only and the mount runs in the foreground. Press Ctrl+C to unmount. Run tools from a second terminal, as on Linux.
+The mountpoint is an empty directory that you own, or a new directory that oxmcp creates and removes. The volume is read-only and the mount runs in the foreground. Press Ctrl+C to unmount. Run tools from a second terminal, as on Linux.
 
 ```bash
 ls ~/openai-docs/tools
@@ -89,21 +89,21 @@ ls ~/openai-docs/tools
 ~/openai-docs/search 'streaming'
 ```
 
-To run the mount in the background, start it with `&` and stop it with `mcpmount unmount PID` or `umount MOUNTPOINT`. This example uses the bundled test server. Run it from the repository root.
+To run the mount in the background, start it with `&` and stop it with `oxmcp unmount PID` or `umount MOUNTPOINT`. This example uses the bundled test server. Run it from the repository root.
 
 ```bash
-target/release/mcpmount mount stdio:// ~/mcp-demo -- python3 tests/mcp_server.py &
+target/release/oxmcp mount stdio:// ~/mcp-demo -- python3 tests/mcp_server.py &
 pid=$!
 until [ -e ~/mcp-demo/search ]; do kill -0 "$pid" || break; sleep 0.1; done
 ~/mcp-demo/tools/do_stuff --help
-target/release/mcpmount unmount "$pid"
+target/release/oxmcp unmount "$pid"
 ```
 
-Tools are the Linux Bash scripts. `mcpfs` calls them through the mounted file system itself, so they also work in sandboxes that deny network and socket access. In a local test, Codex CLI 0.174 ran them inside `codex sandbox`, which denied network access. The macOS NFS client reads a file only up to its reported size, so mcpmount reads a resource when its size is requested, and `ls`, `stat` or Finder can fetch the resources they list. After NFS answers "try again later", an accepted fetch can continue until `--request-timeout` (5 seconds by default, capped at 34 seconds including the wait for a slot). If the fetch queue is full, a later retry can start the fetch. For a server that takes about 16 seconds, use `mcpmount mount --request-timeout 25 URI MOUNTPOINT`. Names are case-sensitive and extended attributes are unavailable. [macOS design, limits and tool calls](docs/macos.md)
+Tools are the Linux Bash scripts. `oxmcp-tool` calls them through the mounted file system itself, so they also work in sandboxes that deny network and socket access. In a local test, Codex CLI 0.174 ran them inside `codex sandbox`, which denied network access. The macOS NFS client reads a file only up to its reported size, so OxMCP reads a resource when its size is requested, and `ls`, `stat` or Finder can fetch the resources they list. After NFS answers "try again later", an accepted fetch can continue until `--request-timeout` (5 seconds by default, capped at 34 seconds including the wait for a slot). If the fetch queue is full, a later retry can start the fetch. For a server that takes about 16 seconds, use `oxmcp mount --request-timeout 25 URI MOUNTPOINT`. Names are case-sensitive and extended attributes are unavailable. [macOS design, limits and tool calls](docs/macos.md)
 
 ## Roadmap
 
-- One `mcpmount` command on every platform, including Linux.
+- One `oxmcp` command on every platform, including Linux.
 - Tool calls over a local channel that works with every mount backend, and without a mount for CI and sandboxes.
 - Servers taken from the existing configuration of Claude Code, Codex and other MCP clients.
 - OAuth sign-in for remote servers.
@@ -118,7 +118,7 @@ From the repository root on Linux, build the binaries with Rust and Cargo. The T
 cargo build --workspace --locked --release
 ```
 
-The binaries are `target/release/mcpmount` (local mounts on Linux, macOS and Windows), `target/release/mcpfs-virtiofs` (VM backend, Linux), and `target/release/mcpfs` (guest helper).
+The binaries are `target/release/oxmcp` (local mounts on Linux, macOS and Windows), `target/release/oxmcp-virtiofs` (VM backend, Linux), and `target/release/oxmcp-tool` (guest helper).
 
 ## Examples
 
@@ -139,7 +139,7 @@ Run these commands from the repository root on Linux. For an unprivileged mount,
 
 ```bash
 mkdir -p /tmp/openai-docs
-target/release/mcpmount mount https://developers.openai.com/mcp /tmp/openai-docs
+target/release/oxmcp mount https://developers.openai.com/mcp /tmp/openai-docs
 ```
 
 The mount runs in the foreground. In another terminal, read the tool's manual, run a search, and unmount it.
@@ -160,17 +160,17 @@ This example uses the public documentation server. [OpenAI Docs MCP](https://dev
 | Local stdio, including authenticated bridges | `stdio:// /tmp/mcp -- program arg1 arg2` |
 | Concrete resource from a template or an unlisted URI | `https://host.example/mcp /tmp/mcp --resource 'records://team/42'` |
 
-For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it, or let mcpmount ask a [bearer token command](#bearer-token-command) for a fresh one. Stdio launches the supplied argv directly.
+For the single-server syntax above, set `OXMCP_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. `MCPFS_BEARER_TOKEN` still works with a deprecation warning and is removed in v0.2.0. Have the server's auth client acquire or refresh the token and remount after replacing it, or let OxMCP ask a [bearer token command](#bearer-token-command) for a fresh one. Stdio launches the supplied argv directly.
 
 ### Recommendation
 
-Use an `https://` endpoint whenever you supply a bearer token, whether through `MCPFS_BEARER_TOKEN`, a named server's `--bearer-token-env` option or `--bearer-token-command`. With `http://`, mcpfs sends the token in the clear.
+Use an `https://` endpoint whenever you supply a bearer token, whether through `OXMCP_BEARER_TOKEN`, a named server's `--bearer-token-env` option or `--bearer-token-command`. With `http://`, OxMCP sends the token in the clear.
 
 ### Mount multiple servers
 
 ```bash
 mkdir -p /tmp/mcp
-target/release/mcpmount mount /tmp/mcp \
+target/release/oxmcp mount /tmp/mcp \
   --server docs https://developers.openai.com/mcp \
   --server local stdio:// --command /path/to/mcp-server
 ```
@@ -185,9 +185,9 @@ The example exposes `docs/tools/` and the namespaces provided by `local/`. The m
 
 ### Bearer token command
 
-`--bearer-token-command PROGRAM` gets the bearer token of an HTTP server from a program. Put it after the mountpoint in the single-server form or among a named server's options. It replaces `--bearer-token-env` and `MCPFS_BEARER_TOKEN` for that server.
+`--bearer-token-command PROGRAM` gets the bearer token of an HTTP server from a program. Put it after the mountpoint in the single-server form or among a named server's options. It replaces `--bearer-token-env`, `OXMCP_BEARER_TOKEN` and `MCPFS_BEARER_TOKEN` for that server.
 
-The program runs without arguments. Its environment has neither `MCPFS_BEARER_TOKEN` nor the variables named by any `--bearer-token-env` on the mount. It must exit with status 0 within 10 seconds and print either the token or a JSON object such as `{"token":"…","expires_in":3600}` to stdout, at most 64 KiB. Its stderr is discarded. mcpmount keeps a plain token for 5 minutes. A JSON token is renewed 10 seconds before `expires_in` runs out, and is kept for at most 24 hours. Concurrent requests share one run of the program. When the server answers HTTP 401, mcpmount runs the program again and retries the request once with the new token.
+The program runs without arguments. Its environment has neither `OXMCP_BEARER_TOKEN`, `MCPFS_BEARER_TOKEN` nor the variables named by any `--bearer-token-env` on the mount. It must exit with status 0 within 10 seconds and print either the token or a JSON object such as `{"token":"…","expires_in":3600}` to stdout, at most 64 KiB. Its stderr is discarded. oxmcp keeps a plain token for 5 minutes. A JSON token is renewed 10 seconds before `expires_in` runs out, and is kept for at most 24 hours. Concurrent requests share one run of the program. When the server answers HTTP 401, oxmcp runs the program again and retries the request once with the new token.
 
 ### Tool call policy
 
@@ -201,7 +201,7 @@ For each call the program receives one line of JSON on stdin and no arguments:
 
 `server` is `null` in the single-server form. Exit status 0 before the time limit allows the call. The default is 5 seconds. Add `--policy-timeout SECONDS` with `--policy-command` directly after `mount` to allow more time, for example when the program asks a person to approve the call. The value can be fractional and must be positive and at most 300 seconds.
 
-Any other status, a timeout or a failure to start the program blocks the call, and the server never receives the request. The tool then fails with `denied by policy:` and the first line of the program's stdout, up to 512 characters. The program does not see `MCPFS_BEARER_TOKEN` or the variables named by `--bearer-token-env`, and its stderr is discarded. Cancelling the tool call stops the program.
+Any other status, a timeout or a failure to start the program blocks the call, and the server never receives the request. The tool then fails with `denied by policy:` and the first line of the program's stdout, up to 512 characters. The program does not see `OXMCP_BEARER_TOKEN`, `MCPFS_BEARER_TOKEN` or the variables named by `--bearer-token-env`, and its stderr is discarded. Cancelling the tool call stops the program.
 
 ### Tool filters
 
@@ -209,37 +209,37 @@ Put filters after the mountpoint in the single-server form, before `--` for stdi
 
 - Repeat `--allow-tool PATTERN` to mount only tools that match at least one allow pattern.
 - Repeat `--deny-tool PATTERN` to hide tools that match any deny pattern. Deny wins over allow. A deny pattern that matches no tool prints one line at startup, so a typo is visible. `--exclude-tool` is a deprecated alias of `--deny-tool` and is removed in v0.2.0.
-- Use `--read-only-tools` once per server to mount only tools whose `annotations.readOnlyHint` is `true`. The server sets this hint, and mcpmount does not verify it. A server you do not trust can mark a write tool as read-only.
+- Use `--read-only-tools` once per server to mount only tools whose `annotations.readOnlyHint` is `true`. The server sets this hint, and oxmcp does not verify it. A server you do not trust can mark a write tool as read-only.
 
 Patterns match the full MCP tool name before filename escaping. `*` matches any number of characters, including zero. `?` matches one Unicode scalar. All other characters are literal. Matching is case-sensitive, with no escaping or character classes. Quote patterns so the shell passes them as written.
 
 ```bash
-mcpmount mount https://example.com/mcp /tmp/mcp --allow-tool 'list_*' --allow-tool 'get_*'
+oxmcp mount https://example.com/mcp /tmp/mcp --allow-tool 'list_*' --allow-tool 'get_*'
 ```
 
 Filters decide which tools are mounted. Resources and skills are unchanged. `--policy-command` can still check each call.
 
 ## Serve a virtio-fs share
 
-Install the `mcpfs` binary and Bash inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.
+Install the `oxmcp-tool` binary and Bash inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.
 
 ```bash
-socket="$XDG_RUNTIME_DIR/mcpfs.sock"
-target/release/mcpfs-virtiofs \
-  --guest-helper /usr/local/bin/mcpfs --uid 1000 --gid 1000 \
+socket="$XDG_RUNTIME_DIR/oxmcp.sock"
+target/release/oxmcp-virtiofs \
+  --guest-helper /usr/local/bin/oxmcp-tool --uid 1000 --gid 1000 \
   https://developers.openai.com/mcp "$socket"
 ```
 
-Pass the socket to a VMM's vhost-user virtio-fs device. For QEMU, these options add the device with the tag `mcpfs` to a VM configured with 2 GiB of RAM. Adjust the guest UID, GID, and memory size to fit your VM.
+Pass the socket to a VMM's vhost-user virtio-fs device. For QEMU, these options add the device with the tag `oxmcp` to a VM configured with 2 GiB of RAM. Adjust the guest UID, GID, and memory size to fit your VM.
 
 ```text
 -object memory-backend-memfd,id=mem,size=2G,share=on
 -machine memory-backend=mem
--chardev socket,id=mcpfs,path=/path/to/mcpfs.sock
--device vhost-user-fs-pci,chardev=mcpfs,tag=mcpfs
+-chardev socket,id=oxmcp,path=/path/to/oxmcp.sock
+-device vhost-user-fs-pci,chardev=oxmcp,tag=oxmcp
 ```
 
-Inside the guest, run `mount -t virtiofs -o ro mcpfs /mnt/mcp`. The backend uses the same single-server and named-server arguments as the FUSE CLI, with a socket path in place of the mountpoint. The guest UID and GID default to the daemon's effective IDs. A process that can execute the mounted tools can act with the backend's MCP credentials. [QEMU vhost-user backends](https://www.qemu.org/docs/master/system/devices/virtio/vhost-user.html)
+Inside the guest, run `mount -t virtiofs -o ro oxmcp /mnt/mcp`. The backend uses the same single-server and named-server arguments as the FUSE CLI, with a socket path in place of the mountpoint. The guest UID and GID default to the daemon's effective IDs. A process that can execute the mounted tools can act with the backend's MCP credentials. [QEMU vhost-user backends](https://www.qemu.org/docs/master/system/devices/virtio/vhost-user.html)
 
 Each daemon serves one VMM connection with a high-priority queue and a single request queue. Start a new daemon for a new connection. The guest validation used QEMU with shared memory and an externally managed socket.
 
@@ -247,11 +247,11 @@ For a resource whose size is learned on open, guest programs that use `sendfile`
 
 ## Crates
 
-- `mcpfs` provides the common tool and search commands and the helper binary for guests.
-- `mcpfs-virtiofs` adapts the VFS to guest filesystem requests on vhost-user queues.
-- `mcpfs-vfs` owns MCP sessions, the namespace, resource and skill caches, open file handles, and tool result selection.
-- `mcpfs-ioctl` maps the VFS to the Linux tool invocation ABI used by both adapters, to the DeviceIoControl ABI on Windows, and to the lookup-based call channel on macOS.
-- `mcpmount` (directory `mcpmount/`) adapts the VFS to a FUSE mount on Linux, a WinFsp mount on Windows and an NFS mount on macOS.
+- `oxmcp-tool` provides the common tool and search commands and the helper binary for guests.
+- `oxmcp-virtiofs` adapts the VFS to guest filesystem requests on vhost-user queues.
+- `oxmcp-vfs` owns MCP sessions, the namespace, resource and skill caches, open file handles, and tool result selection.
+- `oxmcp-ioctl` maps the VFS to the Linux tool invocation ABI used by both adapters, to the DeviceIoControl ABI on Windows, and to the lookup-based call channel on macOS.
+- `oxmcp` (directory `oxmcp/`) adapts the VFS to a FUSE mount on Linux, a WinFsp mount on Windows and an NFS mount on macOS.
 
 ## Files and names
 
@@ -337,7 +337,7 @@ Every tool invocation sends a separate MCP request. A tool call clears its serve
 
 This section describes the Linux ioctl ABI. Windows uses DeviceIoControl, described in [docs/windows.md](docs/windows.md). macOS uses lookups and reads on the mount, described in [docs/macos.md](docs/macos.md).
 
-Help is embedded in each script as literal data. Bash builtins handle help and split command-line options. The same local mcpfs binary encodes the values as one JSON object and opens the mounted script read-only. The daemon selects the tool by inode. Keep the binary at its original path while mounted.
+Help is embedded in each script as literal data. Bash builtins handle help and split command-line options. The same local oxmcp-tool binary encodes the values as one JSON object and opens the mounted script read-only. The daemon selects the tool by inode. Keep the binary at its original path while mounted.
 
 | ioctl | Linux encoding | Operation |
 | --- | --- | --- |
@@ -345,7 +345,7 @@ Help is embedded in each script as literal data. Bash builtins handle help and s
 | RUN | `_IO('M', 0x71)` | Seal the arguments and resolve one invocation. Returns 1 for JSON success, 2 for a tool or RPC error, and 3 for verbatim text encoded as a JSON string. Older daemons return 0 with the status in the result JSON. |
 | NEXT | `_IOR('M', 0x72, char[4096])` | Read the next framed chunk of compact JSON. A zero length means EOF. |
 
-The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. mcpfs starts cancelling an MCP resource read or tool call after the request timeout, 5 seconds by default, without a response. Cancellation is best effort: a timed-out tool may already have changed remote state, and a server that resumes reading may still run it. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
+The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. oxmcp-tool starts cancelling an MCP resource read or tool call after the request timeout, 5 seconds by default, without a response. Cancellation is best effort: a timed-out tool may already have changed remote state, and a server that resumes reading may still run it. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
 
 Tool invocations and resource fetches run independently of the FUSE request dispatcher. Directory listings, metadata, and reads from open files can proceed while an MCP request is pending. The server determines how it handles concurrent requests.
 
@@ -364,38 +364,38 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 The virtio-fs integration test sends filesystem operations and a tool invocation through shared guest memory and real vhost-user queues. It runs without a VM. Run the live FUSE test separately on a host with `/dev/fuse` and `fusermount3`.
 
 ```bash
-cargo test --locked -p mcpmount --test linux_mount -- --ignored
+cargo test --locked -p oxmcp --test linux_mount -- --ignored
 ```
 
-On Windows, the same workspace commands run the portable tests. The live WinFsp tests need the WinFsp runtime, Python 3.11 through the `py` launcher, Git for Windows in `C:\Program Files\Git`, and a free drive letter from `M:` to `Z:`. Before the first mount they build `mcpfs.exe` and put it next to the adapter.
+On Windows, the same workspace commands run the portable tests. The live WinFsp tests need the WinFsp runtime, Python 3.11 through the `py` launcher, Git for Windows in `C:\Program Files\Git`, and a free drive letter from `M:` to `Z:`. Before the first mount they build `oxmcp-tool.exe` and put it next to the adapter.
 
 ```powershell
-cargo test --locked -p mcpmount --test windows_mount -- --ignored
+cargo test --locked -p oxmcp --test windows_mount -- --ignored
 ```
 
-On macOS, the workspace commands run the portable tests. The vendored NFS server is outside the workspace and has no lock file of its own, so its tests run with a separate command. The live NFS test needs Python 3 and builds `mcpfs` before the first mount.
+On macOS, the workspace commands run the portable tests. The vendored NFS server is outside the workspace and has no lock file of its own, so its tests run with a separate command. The live NFS test needs Python 3 and builds `oxmcp-tool` before the first mount.
 
 ```bash
 cargo test --manifest-path third_party/nfs3_server/Cargo.toml
-cargo test --locked -p mcpmount --test macos_mount -- --ignored
+cargo test --locked -p oxmcp --test macos_mount -- --ignored
 ```
 
 ## Changes from upstream
 
-mcpmount changes openai/mcpfs at commit [48b359f](https://github.com/openai/mcpfs/commit/48b359f59fb58b7d679594d42dadaa205fd2e62c) as follows. Fixes taken from open upstream pull requests link to them.
+Through mcpmount, OxMCP changes openai/mcpfs at commit [48b359f](https://github.com/openai/mcpfs/commit/48b359f59fb58b7d679594d42dadaa205fd2e62c) as follows. Fixes taken from open upstream pull requests link to them.
 
 Windows only:
 
-- `mcpmount` mounts servers on a drive letter or a new directory. `mcpmount unmount PID` stops a mount started in the background.
-- `mcpfs.exe` is the tool and search shim. Tools run through the DeviceIoControl ABI described in [docs/windows.md](docs/windows.md).
+- `oxmcp` mounts servers on a drive letter or a new directory. `oxmcp unmount PID` stops a mount started in the background.
+- `oxmcp-tool.exe` is the tool and search shim. Tools run through the DeviceIoControl ABI described in [docs/windows.md](docs/windows.md).
 - Names are made safe for Windows. Stdio servers are found through `PATH` and `PATHEXT` and run in a Job Object, so the whole process tree stops on unmount.
 - `scripts/release-windows` builds the Windows zip and the source zip of a release.
 - A stdio request cancelled before it was written is dropped from the write queue. A request already being written is followed by its cancellation.
 
 macOS only:
 
-- `mcpmount` mounts servers through the system NFS client. It serves a read-only NFSv3 export over a private Unix socket, as described in [docs/macos.md](docs/macos.md). `mcpmount unmount PID` stops a mount started in the background.
-- `mcpfs` calls tools through lookups and reads on the mount instead of ioctl, so the Linux tool scripts and search work unchanged.
+- `oxmcp` mounts servers through the system NFS client. It serves a read-only NFSv3 export over a private Unix socket, as described in [docs/macos.md](docs/macos.md). `oxmcp unmount PID` stops a mount started in the background.
+- `oxmcp-tool` calls tools through lookups and reads on the mount instead of ioctl, so the Linux tool scripts and search work unchanged.
 - The stdio transport handles cancellation as on Windows and runs the server in its own process group. Unmounting stops the processes left in that group.
 - `third_party/nfs3_server` is a modified copy of nfs3_server 0.11.1. Its changes are listed in its MODIFICATIONS.md.
 - `scripts/release-macos` builds the macOS zip of a release.
@@ -406,7 +406,7 @@ Shared code, which also changes Linux:
 - The request deadline also covers sending the request. A tool call, resource read or subscription returns at the deadline even when a stdio server stops reading its input. If the client has already queued a tool call or resource read, a timeout tries to send its cancellation in the background for up to 2 seconds.
 - Startup handles a `server/discover` reply that arrives after the fallback to `initialize`. Only stdio reuses it to finish the handshake, as described in [Mount multiple servers](#mount-multiple-servers). When connection negotiation fails, a late `server/discover` error is added to its diagnostic, and closing the failed connection takes at most 3 seconds.
 - Stopping a stdio server allows 3 seconds in total for closing its transport and for the process to exit, then kills the process. Upstream waits for the transport to close without a time limit.
-- `search --help` reports a failed write to stdout as an error instead of panicking. Diagnostics from the shared VFS core ignore a closed stderr. The FUSE and virtio-fs adapters print as upstream, except that `mcpmount` on Linux, like `mcpfs`, ignores a closed stderr when it prints the error it exits with.
+- `search --help` reports a failed write to stdout as an error instead of panicking. Diagnostics from the shared VFS core ignore a closed stderr. The FUSE and virtio-fs adapters print as upstream, except that `oxmcp` on Linux, like `oxmcp-tool`, ignores a closed stderr when it prints the error it exits with.
 - A server that declares the skills extension with empty settings mounts with `directoryRead` treated as false. Upstream panics during discovery.
 - `.gitattributes` checks out text files with LF line endings, so the bash scripts also work from a Windows checkout.
 - A resource read or tool call whose caller stops waiting, for example after an interrupted read, is cancelled as after a timeout. No cancellation is sent if the response has already arrived. The resource cache forgets a read that all its callers abandoned.
@@ -425,25 +425,25 @@ Shared code, which also changes Linux:
 - A resource read whose bytes are unchanged keeps the MIME type of the previous read when the server omits it. From [openai/mcpfs#16](https://github.com/openai/mcpfs/pull/16).
 - Named options are derived from a tool schema whose root is a local `$ref` and from `allOf` branches with compatible types. From [openai/mcpfs#23](https://github.com/openai/mcpfs/pull/23) and [openai/mcpfs#24](https://github.com/openai/mcpfs/pull/24).
 - A tool whose schema declares no properties but accepts an empty object can be called without input, as described in [Tool arguments](#tool-arguments). Its help shows the bare call next to named options. From [openai/mcpfs#20](https://github.com/openai/mcpfs/pull/20) and [openai/mcpfs#22](https://github.com/openai/mcpfs/pull/22). Unlike [openai/mcpfs#20](https://github.com/openai/mcpfs/pull/20), a schema with declared optional properties still needs explicit input.
-- rmcp is updated from 3.6.0 to 3.12.1, which no longer depends on `chrono`. mcpmount keeps its own HTTP response limits on every path and leaves automatic replacement of expired HTTP sessions off, so a tool call is never sent twice. A tool reply without `content` prints `[]`, as with rmcp's own client. As with 3.6.0, a server's SSE `retry` interval is at least one second, and an SSE reconnect that still gets HTTP 401 after `--bearer-token-command` renewed the token keeps retrying with backoff. From [openai/mcpfs#33](https://github.com/openai/mcpfs/pull/33).
+- rmcp is updated from 3.6.0 to 3.12.1, which no longer depends on `chrono`. OxMCP keeps its own HTTP response limits on every path and leaves automatic replacement of expired HTTP sessions off, so a tool call is never sent twice. A tool reply without `content` prints `[]`, as with rmcp's own client. As with 3.6.0, a server's SSE `retry` interval is at least one second, and an SSE reconnect that still gets HTTP 401 after `--bearer-token-command` renewed the token keeps retrying with backoff. From [openai/mcpfs#33](https://github.com/openai/mcpfs/pull/33).
 - The test MCP server has extra modes behind explicit flags.
 
 Linux adapters, scripts and examples:
 
-- `mcpmount mount --help`, `scripts/mount --help` and `scripts/unmount --help` print usage without mounting or unmounting. `mcpmount unmount --help` does the same on Windows and macOS. From [openai/mcpfs#5](https://github.com/openai/mcpfs/pull/5) and [openai/mcpfs#12](https://github.com/openai/mcpfs/pull/12).
+- `oxmcp mount --help`, `scripts/mount --help` and `scripts/unmount --help` print usage without mounting or unmounting. `oxmcp unmount --help` does the same on Windows and macOS. From [openai/mcpfs#5](https://github.com/openai/mcpfs/pull/5) and [openai/mcpfs#12](https://github.com/openai/mcpfs/pull/12).
 - A local FUSE mount writes the Bash it found at mount time into the tool scripts' first line, so tools also work on systems without `/bin/bash`, such as NixOS. It uses `/bin/bash` when that exists and otherwise the first `bash` on `PATH`. If it finds neither, the mount still starts and scripts keep `/bin/bash`. virtio-fs scripts keep `/bin/bash`. From [openai/mcpfs#32](https://github.com/openai/mcpfs/pull/32), for [openai/mcpfs#30](https://github.com/openai/mcpfs/issues/30).
-- `mcpfs-virtiofs` names the option whose value is missing in `--uid` and `--gid` errors, and accepts tool ioctls from 32-bit guests that set the compat flag. From [openai/mcpfs#7](https://github.com/openai/mcpfs/pull/7) and [openai/mcpfs#8](https://github.com/openai/mcpfs/pull/8).
+- `oxmcp-virtiofs` names the option whose value is missing in `--uid` and `--gid` errors, and accepts tool ioctls from 32-bit guests that set the compat flag. From [openai/mcpfs#7](https://github.com/openai/mcpfs/pull/7) and [openai/mcpfs#8](https://github.com/openai/mcpfs/pull/8).
 - The QEMU demos use `-cpu max` and 1 GiB of memory. The FUSE demo checks its prerequisites before building, and the Cargo demo targets fail when their executable is missing or ambiguous. From [openai/mcpfs#28](https://github.com/openai/mcpfs/pull/28), for [openai/mcpfs#27](https://github.com/openai/mcpfs/issues/27), [openai/mcpfs#10](https://github.com/openai/mcpfs/pull/10) and [openai/mcpfs#11](https://github.com/openai/mcpfs/pull/11).
 
-Modified upstream source and manifest files carry a one-line notice. `Cargo.lock` is generated, and this README describes its own changes.
+Modified upstream source and manifest files carry a one-line notice, and files changed in OxMCP add `Modified in OxMCP.` `Cargo.lock` is generated, and this README describes its own changes.
 
 ## License
 
 Copyright (c) 2026 OpenAI. mcpfs is licensed under the [Apache License, Version 2.0](LICENSE).
 
-The changes in mcpmount, including the Windows and macOS adapters, are copyright (c) 2026 Xopoko and are licensed under the same license.
+The changes in mcpmount, including the Windows and macOS adapters, are copyright (c) 2026 Xopoko and are licensed under the same license. Changes made in OxMCP are licensed under the same license. See [NOTICE](NOTICE) for the origin of each part.
 
-The Windows release executable `mcpmount.exe` statically links the [winfsp](https://crates.io/crates/winfsp) and [winfsp-sys](https://crates.io/crates/winfsp-sys) crates, which are licensed under GPL-3.0. That executable is therefore distributed under the GNU General Public License, version 3, in [LICENSE-GPL-3.0.txt](LICENSE-GPL-3.0.txt). Each [release](https://github.com/Xopoko/mcpmount/releases) offers `mcpmount-VERSION-source.zip` next to the Windows zip: the source at the release tag with every Rust dependency vendored, from which the executables are built offline as described in [Release build](docs/windows.md#release-build). `mcpmount.exe` and that source taken as a whole are distributed under GPL-3.0, and the mcpmount code in it keeps its Apache 2.0 license. Both zips include `THIRD-PARTY-NOTICES.txt` with the licenses of the Rust crates the executables are built from, and every vendored crate keeps its own license files in the source zip. The vendored `winfsp-sys` crate ships WinFsp DLLs, import libraries and headers, and that file links their WinFsp source release. `mcpfs.exe` does not link GPL code.
+The Windows release executable `oxmcp.exe` statically links the [winfsp](https://crates.io/crates/winfsp) and [winfsp-sys](https://crates.io/crates/winfsp-sys) crates, which are licensed under GPL-3.0. That executable is therefore distributed under the GNU General Public License, version 3, in [LICENSE-GPL-3.0.txt](LICENSE-GPL-3.0.txt). Each [release](https://github.com/anatolykoptev/oxmcp/releases) offers `oxmcp-VERSION-source.zip` next to the Windows zip: the source at the release tag with every Rust dependency vendored, from which the executables are built offline as described in [Release build](docs/windows.md#release-build). `oxmcp.exe` and that source taken as a whole are distributed under GPL-3.0, and the oxmcp code in it keeps its Apache 2.0 license. Both zips include `THIRD-PARTY-NOTICES.txt` with the licenses of the Rust crates the executables are built from, and every vendored crate keeps its own license files in the source zip. The vendored `winfsp-sys` crate ships WinFsp DLLs, import libraries and headers, and that file links their WinFsp source release. `oxmcp-tool.exe` does not link GPL code.
 
 The macOS executables link no GPL code. They include a modified copy of [nfs3_server](https://github.com/Vaiz/nfs3), licensed under the BSD 3-Clause License in [third_party/nfs3_server/LICENSE](third_party/nfs3_server/LICENSE). The macOS zip includes `THIRD-PARTY-NOTICES.txt` for the crates it is built from.
 
