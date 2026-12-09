@@ -15,17 +15,14 @@ use {
 };
 
 #[cfg(target_os = "linux")]
-const USAGE: &str = "\
+const SYNOPSIS: &str = "\
 mcpfs-fusefs mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-file PATH | --bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]
-mcpfs-fusefs mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-file PATH | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpfs-fusefs mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-file PATH | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]...";
 
---policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
---policy-timeout SECONDS sets its time limit, up to 300 seconds (default 5).
---bearer-token-file PATH reads the token from a file (mode 0600, owned by the running user) on every
-request, so a rotated token needs no remount. Prefer it to --bearer-token-env: an environment variable
-is inherited by every child process and readable through /proc/PID/environ.
-Tool filters per server: [--allow-tool PATTERN]... [--deny-tool PATTERN]... [--read-only-tools]
-In a named mount, --command consumes arguments up to the next --server.";
+#[cfg(target_os = "linux")]
+fn usage() -> String {
+    format!("{SYNOPSIS}\n\n{}", mcpfs_vfs::MOUNT_OPTIONS_HELP)
+}
 
 #[cfg(target_os = "linux")]
 fn executable_interpreter(path: &Path) -> bool {
@@ -100,11 +97,11 @@ fn run() -> Result<bool> {
     let help = |flag: &OsString| flag == "--help" || flag == "-h";
     match args.as_slice() {
         [flag] if help(flag) => {
-            println!("{USAGE}");
+            println!("{}", usage());
             Ok(true)
         }
         [op, flag] if op == "mount" && help(flag) => {
-            println!("{USAGE}");
+            println!("{}", usage());
             Ok(true)
         }
         [op, rest @ ..] if op == "mount" => mount(rest),

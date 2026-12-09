@@ -30,17 +30,17 @@ use crate::fs::{Controls, DISPATCHER_THREADS, Mount, volume_params};
 use crate::security::{check, for_current_user, owned_handle};
 use crate::stop_pipe;
 
-const USAGE: &str = "\
+const SYNOPSIS: &str = "\
 mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] SERVER_URI MOUNTPOINT [--resource URI]... [--bearer-token-command PROGRAM] [TOOL FILTERS] [-- PROGRAM ARG...]
 mcpmount mount [--policy-command PROGRAM] [--policy-timeout SECONDS] [--request-timeout SECONDS] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR | --bearer-token-command PROGRAM] [--request-timeout SECONDS] [TOOL FILTERS] [--command PROGRAM ARG...] [--server NAME URI ...]...
 mcpmount unmount PID
 
 MOUNTPOINT is a drive letter (M:) or a new directory inside an existing directory.
-The mount runs in the foreground. Press Ctrl+C or use unmount PID to stop it.
---policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
---policy-timeout SECONDS sets its time limit, up to 300 seconds (default 5).
-Tool filters per server: [--allow-tool PATTERN]... [--deny-tool PATTERN]... [--read-only-tools]
-In a named mount, --command consumes arguments up to the next --server.";
+The mount runs in the foreground. Press Ctrl+C or use unmount PID to stop it.";
+
+fn usage() -> String {
+    format!("{SYNOPSIS}\n{}", mcpfs_vfs::MOUNT_OPTIONS_HELP)
+}
 
 static SHUTDOWN: OnceLock<Shutdown> = OnceLock::new();
 
@@ -281,7 +281,7 @@ pub fn run() -> Result<()> {
     match args.as_slice() {
         [command, rest @ ..] if command == "mount" => {
             if matches!(rest, [flag] if flag == "--help" || flag == "-h") {
-                writeln!(io::stdout().lock(), "{USAGE}")?;
+                writeln!(io::stdout().lock(), "{}", usage())?;
                 Ok(())
             } else {
                 mount(rest)
@@ -305,9 +305,9 @@ pub fn run() -> Result<()> {
                 .block_on(stop_pipe::unmount(pid))
         }
         [flag] if flag == "--help" || flag == "-h" => {
-            writeln!(io::stdout().lock(), "{USAGE}")?;
+            writeln!(io::stdout().lock(), "{}", usage())?;
             Ok(())
         }
-        _ => bail!("{USAGE}"),
+        _ => bail!("{}", usage()),
     }
 }

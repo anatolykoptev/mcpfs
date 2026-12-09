@@ -10,9 +10,57 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use crate::tool_filter::ToolFilter;
-use crate::{DEFAULT_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, policy, tree};
+use crate::{
+    DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, policy,
+    report, tree,
+};
 
 pub(crate) const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
+
+const TIMEOUT_FLAG: &str = "--request-timeout";
+/// Deprecated spelling of [`TIMEOUT_FLAG`] from the fork; same field, removed in v0.2.0.
+const TIMEOUT_ALIAS: &str = "--tool-timeout";
+const DENY_FLAG: &str = "--deny-tool";
+/// Deprecated spelling of [`DENY_FLAG`] from the fork; same list, removed in v0.2.0.
+const DENY_ALIAS: &str = "--exclude-tool";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spelling {
+    Canonical,
+    Deprecated,
+}
+
+/// Recognise both spellings of the request-timeout flag. Every place that treats the flag
+/// specially (the three parse sites and their mountpoint look-ahead) goes through here.
+fn timeout_flag(arg: &OsStr) -> Option<Spelling> {
+    if arg == TIMEOUT_FLAG {
+        Some(Spelling::Canonical)
+    } else if arg == TIMEOUT_ALIAS {
+        Some(Spelling::Deprecated)
+    } else {
+        None
+    }
+}
+
+/// Which deprecated flags a mount's arguments used, so each warns once per mount.
+#[derive(Default)]
+struct Deprecated {
+    timeout: bool,
+    deny: bool,
+}
+
+impl Deprecated {
+    fn report(&self) {
+        for (used, alias, flag) in [
+            (self.timeout, TIMEOUT_ALIAS, TIMEOUT_FLAG),
+            (self.deny, DENY_ALIAS, DENY_FLAG),
+        ] {
+            if used {
+                report(format_args!("{alias} is deprecated, use {flag}"));
+            }
+        }
+    }
+}
 
 pub struct Server {
     name: Option<String>,
@@ -34,6 +82,7 @@ impl Server {
         uri: &OsStr,
         mut options: &[OsString],
         mount_timeout: &mut Option<Duration>,
+        deprecated: &mut Deprecated,
     ) -> Result<Self> {
         let uri = uri.to_str().context("server URI must be UTF-8")?.into();
         let command_flag = if name.is_some() { "--command" } else { "--" };
@@ -52,23 +101,24 @@ impl Server {
         };
         while !options.is_empty() {
             match options {
-                [flag, ..] if flag == "--request-timeout" => {
+                [flag, ..] if timeout_flag(flag).is_some() => {
                     let timeout = if server.name.is_some() {
                         &mut server.request_timeout
                     } else {
                         &mut *mount_timeout
                     };
-                    options = take_request_timeout(options, timeout)?;
+                    options = take_request_timeout(options, timeout, deprecated)?;
                 }
                 [flag, value, tail @ ..] if flag == "--resource" => {
                     let resource = value.to_str().context("resource URI must be UTF-8")?;
                     server.resources.push(resource.into());
                     options = tail;
                 }
-                [flag, ..] if flag == "--allow-tool" || flag == "--deny-tool" => {
+                [flag, ..] if flag == "--allow-tool" || flag == DENY_FLAG || flag == DENY_ALIAS => {
                     let patterns = if flag == "--allow-tool" {
                         &mut server.tool_filter.allow
                     } else {
+                        deprecated.deny |= flag == DENY_ALIAS;
                         &mut server.tool_filter.deny
                     };
                     let [_, value, tail @ ..] = options else {
@@ -302,21 +352,29 @@ pub(crate) fn command_policy(servers: &[Server]) -> Option<policy::CommandPolicy
 fn take_request_timeout<'a>(
     args: &'a [OsString],
     timeout: &mut Option<Duration>,
+    deprecated: &mut Deprecated,
 ) -> Result<&'a [OsString]> {
-    if args.first().is_none_or(|arg| arg != "--request-timeout") {
+    let Some(spelling) = args.first().and_then(|arg| timeout_flag(arg)) else {
         return Ok(args);
-    }
-    ensure!(timeout.is_none(), "duplicate --request-timeout");
+    };
+    deprecated.timeout |= spelling == Spelling::Deprecated;
+    ensure!(timeout.is_none(), "duplicate {TIMEOUT_FLAG}");
+    let invalid = || {
+        format!(
+            "{TIMEOUT_FLAG} requires positive seconds up to {}",
+            MAX_REQUEST_TIMEOUT.as_secs()
+        )
+    };
     let [_, seconds, rest @ ..] = args else {
-        bail!("--request-timeout requires positive seconds");
+        bail!(invalid());
     };
     *timeout = Some(
         seconds
             .to_str()
             .and_then(|seconds| seconds.parse().ok())
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-            .filter(|seconds| !seconds.is_zero())
-            .context("--request-timeout requires positive seconds")?,
+            .filter(|seconds| !seconds.is_zero() && *seconds <= MAX_REQUEST_TIMEOUT)
+            .with_context(invalid)?,
     );
     Ok(rest)
 }
@@ -326,15 +384,16 @@ fn leading_options<'a>(
     timeout: &mut Option<Duration>,
     policy: &mut Option<PathBuf>,
     policy_timeout: &mut Option<Duration>,
+    deprecated: &mut Deprecated,
 ) -> Result<&'a [OsString]> {
     // In the legacy named form the first token is a mountpoint, even if it
     // spells an option. In the single-server form the second token is positional.
     while !matches!(args, [_, flag, ..] if flag == "--server")
-        && !matches!(args, [_, flag, _, server, ..] if flag == "--request-timeout" && server == "--server")
+        && !matches!(args, [_, flag, _, server, ..] if timeout_flag(flag).is_some() && server == "--server")
     {
         match args {
-            [flag, ..] if flag == "--request-timeout" => {
-                args = take_request_timeout(args, timeout)?;
+            [flag, ..] if timeout_flag(flag).is_some() => {
+                args = take_request_timeout(args, timeout, deprecated)?;
             }
             [flag, ..] if flag == "--policy-command" => {
                 ensure!(policy.is_none(), "duplicate --policy-command");
@@ -373,10 +432,26 @@ fn leading_options<'a>(
 /// deadline for resource and tool requests. A named server can override the deadline in its
 /// options before `--command`.
 pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> {
+    let mut deprecated = Deprecated::default();
+    let parsed = parse_mount_options(args, &mut deprecated)?;
+    deprecated.report();
+    Ok(parsed)
+}
+
+fn parse_mount_options<'a>(
+    args: &'a [OsString],
+    deprecated: &mut Deprecated,
+) -> Result<(&'a Path, Vec<Server>, Duration)> {
     let mut timeout = None;
     let mut policy = None;
     let mut policy_timeout = None;
-    let args = leading_options(args, &mut timeout, &mut policy, &mut policy_timeout)?;
+    let args = leading_options(
+        args,
+        &mut timeout,
+        &mut policy,
+        &mut policy_timeout,
+        deprecated,
+    )?;
     ensure!(
         policy_timeout.is_none() || policy.is_some(),
         "--policy-timeout requires --policy-command"
@@ -392,13 +467,13 @@ pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> 
     };
     let named_options = match options {
         [flag, seconds, server, ..]
-            if flag == "--request-timeout"
+            if timeout_flag(flag).is_some()
                 && seconds != "--"
                 && seconds != "--resource"
                 && seconds != "--bearer-token-command"
                 && server == "--server" =>
         {
-            take_request_timeout(options, &mut timeout)?
+            take_request_timeout(options, &mut timeout, deprecated)?
         }
         _ => options,
     };
@@ -419,6 +494,7 @@ pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> 
                 uri,
                 options,
                 &mut timeout,
+                deprecated,
             )?);
         }
         servers[0].policy_command = policy;
@@ -431,7 +507,7 @@ pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> 
     let [mount, options @ ..] = options else {
         bail!("expected MCP server options");
     };
-    let mut server = Server::parse(None, first, options, &mut timeout)?;
+    let mut server = Server::parse(None, first, options, &mut timeout, deprecated)?;
     server.policy_command = policy;
     Ok((
         Path::new(mount),
@@ -1281,6 +1357,194 @@ mod tests {
             .chain(extra.iter().copied())
             .map(Into::into)
             .collect()
+    }
+
+    /// The state the timeout spelling must not change: mountpoint, per-server deadlines, default.
+    fn timeout_state(args: &[&str]) -> (PathBuf, Vec<Option<Duration>>, Duration) {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let (mount, servers, default) = parse_mount(&args).unwrap();
+        (
+            mount.to_path_buf(),
+            servers
+                .iter()
+                .map(|server| server.request_timeout)
+                .collect(),
+            default,
+        )
+    }
+
+    fn spell<'a>(args: &[&'a str], flag: &'a str) -> Vec<&'a str> {
+        args.iter()
+            .map(|arg| if *arg == "FLAG" { flag } else { arg })
+            .collect()
+    }
+
+    #[test]
+    fn tool_timeout_alias_sets_the_same_state_as_request_timeout() {
+        let uri = "https://a.invalid/alpha/mcp";
+        let positions: [&[&str]; 3] = [
+            // before the mountpoint
+            &["FLAG", "120", "/m", "--server", "alpha", uri],
+            // between the mountpoint and the first --server
+            &["/m", "FLAG", "120", "--server", "alpha", uri],
+            // after a server's URI
+            &["/m", "--server", "alpha", uri, "FLAG", "120"],
+        ];
+        for args in positions {
+            let canonical = timeout_state(&spell(args, "--request-timeout"));
+            let alias = timeout_state(&spell(args, "--tool-timeout"));
+            assert_eq!(alias, canonical, "{args:?}");
+            assert!(
+                canonical.1[0] == Some(Duration::from_secs(120))
+                    || canonical.2 == Duration::from_secs(120),
+                "the flag was not applied: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_fork_argv_parses() {
+        let args: Vec<OsString> = [
+            "/m",
+            "--tool-timeout",
+            "120",
+            "--server",
+            "alpha",
+            "https://a.invalid/alpha/mcp",
+            "--bearer-token-file",
+            "/t1",
+            "--server",
+            "beta",
+            "https://a.invalid/beta/mcp",
+            "--exclude-tool",
+            "write_thing",
+            "--bearer-token-file",
+            "/t2",
+        ]
+        .map(OsString::from)
+        .into();
+        let (mount, servers, default) = parse_mount(&args).unwrap();
+        assert_eq!(mount, Path::new("/m"));
+        assert_eq!(servers.len(), 2);
+        for server in &servers {
+            assert_eq!(server.request_timeout(default), Duration::from_secs(120));
+        }
+        assert!(servers[0].tool_filter.deny.is_empty());
+        assert_eq!(servers[1].tool_filter.deny, ["write_thing"]);
+        #[cfg(unix)]
+        assert!(servers.iter().all(Server::has_token_file));
+    }
+
+    #[test]
+    fn request_timeout_rejects_zero_negative_nan_and_more_than_an_hour() {
+        let parse = |seconds: &str| {
+            parse_mount(&mount_args(&["--request-timeout", seconds])).map(|(_, servers, _)| servers)
+        };
+        for bad in ["0", "-1", "nan", "3600.5", "1e9"] {
+            let error = parse(bad)
+                .err()
+                .unwrap_or_else(|| panic!("{bad} was accepted"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires positive seconds up to 3600"),
+                "{bad}: {error}"
+            );
+        }
+        for (good, expected) in [
+            ("0.3", Duration::from_millis(300)),
+            ("3600", MAX_REQUEST_TIMEOUT),
+        ] {
+            let servers = parse(good).unwrap();
+            assert_eq!(servers[0].request_timeout, Some(expected), "{good}");
+        }
+        // The alias goes through the same bound.
+        assert!(parse_mount(&mount_args(&["--tool-timeout", "3601"])).is_err());
+    }
+
+    #[test]
+    fn both_spellings_for_one_scope_is_a_duplicate() {
+        for args in [
+            mount_args(&["--tool-timeout", "5", "--request-timeout", "5"]),
+            mount_args(&["--request-timeout", "5", "--tool-timeout", "5"]),
+            [
+                "--tool-timeout",
+                "5",
+                "/m",
+                "--request-timeout",
+                "5",
+                "--server",
+                "a",
+                "https://a.invalid",
+            ]
+            .map(OsString::from)
+            .into(),
+        ] {
+            let error = parse_mount(&args).err().unwrap();
+            assert!(error.to_string().contains("duplicate"), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn exclude_tool_alias_pushes_onto_the_deny_list() {
+        let args = mount_args(&[
+            "--exclude-tool",
+            "x",
+            "--deny-tool",
+            "y",
+            "--allow-tool",
+            "z",
+            "--exclude-tool",
+            "w",
+        ]);
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        assert_eq!(servers[0].tool_filter.deny, ["x", "y", "w"]);
+        assert_eq!(servers[0].tool_filter.allow, ["z"]);
+        let error = parse_mount(&mount_args(&["--exclude-tool"])).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("--exclude-tool requires a pattern")
+        );
+    }
+
+    #[test]
+    fn deprecated_flags_warn_once_each() {
+        let captured = crate::Captured::start();
+        // Each alias is used several times, at mount level and per server.
+        let args: Vec<OsString> = [
+            "--tool-timeout",
+            "9",
+            "/m",
+            "--server",
+            "a",
+            "https://a.invalid",
+            "--tool-timeout",
+            "8",
+            "--exclude-tool",
+            "x",
+            "--exclude-tool",
+            "y",
+            "--server",
+            "b",
+            "https://b.invalid",
+            "--exclude-tool",
+            "z",
+        ]
+        .map(OsString::from)
+        .into();
+        parse_mount(&args).unwrap();
+        assert_eq!(
+            captured.lines(),
+            [
+                "--tool-timeout is deprecated, use --request-timeout",
+                "--exclude-tool is deprecated, use --deny-tool",
+            ]
+        );
+        // The canonical spellings print nothing.
+        let quiet = crate::Captured::start();
+        parse_mount(&mount_args(&["--request-timeout", "5", "--deny-tool", "x"])).unwrap();
+        assert!(quiet.lines().is_empty(), "{:?}", quiet.lines());
     }
 
     #[test]

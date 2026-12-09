@@ -177,7 +177,7 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
 
 The client first sends `server/discover` and falls back to `initialize` after 10 seconds without a reply. If a stdio server then rejects `initialize` with an error for that request, the client waits up to 30 seconds for the outstanding `server/discover` reply. A successful reply establishes the session on the same connection within the 120-second connection deadline.
 
-Put `--request-timeout SECONDS` directly after `mount` in either form, after the mountpoint in the single-server form, before `--` for a stdio server, or between the mountpoint and the first `--server` in the named form. It sets the deadline for each resource read and tool call. In the named form, the same option among a server's options, before `--command`, sets the deadline for that server only. The default is 5 seconds and fractional values are accepted. Resource subscriptions keep a fixed 5-second deadline.
+Put `--request-timeout SECONDS` directly after `mount` in either form, after the mountpoint in the single-server form, before `--` for a stdio server, or between the mountpoint and the first `--server` in the named form. It sets the deadline for each resource read and tool call. In the named form, the same option among a server's options, before `--command`, sets the deadline for that server only. The default is 5 seconds, fractional values are accepted and the most is 3600; a larger value is rejected, so a typo cannot mean "never". `--tool-timeout` is a deprecated alias of the same flag and is removed in v0.2.0. Resource subscriptions keep a fixed 5-second deadline.
 
 Repeat `--server NAME URI` to add a server. Put its `--resource URI`, `--bearer-token-env VAR` or `--bearer-token-command PROGRAM`, and `--request-timeout SECONDS` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come only from each server's explicit `--bearer-token-env` or `--bearer-token-command` option.
 
@@ -208,7 +208,7 @@ Any other status, a timeout or a failure to start the program blocks the call, a
 Put filters after the mountpoint in the single-server form, before `--` for stdio. In the named form, put them after that server's `--server NAME URI` and before its `--command`.
 
 - Repeat `--allow-tool PATTERN` to mount only tools that match at least one allow pattern.
-- Repeat `--deny-tool PATTERN` to hide tools that match any deny pattern. Deny wins over allow.
+- Repeat `--deny-tool PATTERN` to hide tools that match any deny pattern. Deny wins over allow. A deny pattern that matches no tool prints one line at startup, so a typo is visible. `--exclude-tool` is a deprecated alias of `--deny-tool` and is removed in v0.2.0.
 - Use `--read-only-tools` once per server to mount only tools whose `annotations.readOnlyHint` is `true`. The server sets this hint, and mcpmount does not verify it. A server you do not trust can mark a write tool as read-only.
 
 Patterns match the full MCP tool name before filename escaping. `*` matches any number of characters, including zero. `?` matches one Unicode scalar. All other characters are literal. Matching is case-sensitive, with no escaping or character classes. Quote patterns so the shell passes them as written.
