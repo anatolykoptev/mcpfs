@@ -22,7 +22,7 @@ jobs:
           only-issue-labels: needs-info
           days-before-issue-stale: 7
           days-before-issue-close: 7
-          stale-issue-label: stale
+          stale-issue-label: needs-info-stale
           stale-issue-message: >-
             This issue is still waiting for the information requested above.
             It will be closed in 7 days if there's no reply.

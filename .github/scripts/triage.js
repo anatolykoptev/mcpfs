@@ -13,7 +13,8 @@ const LARGE_PR_MARKER = '<!-- oxmcp-triage:large-pr -->';
 const DRAFT_IDLE_DAYS = 30;
 const CONFLICT_IDLE_DAYS = 30;
 const PR_IDLE_DAYS = 60;
-const ISSUE_EXEMPT_LABELS = ['bug', 'planned'];
+// needs-info issues have their own 14-day window; the version sweep must not cut it short.
+const ISSUE_EXEMPT_LABELS = ['bug', 'planned', 'needs-info'];
 const PR_EXEMPT_LABELS = ['planned'];
 // Stay under the secondary limit of about 500 content-creating requests per hour.
 const WRITE_INTERVAL_MS = 8000;
@@ -173,18 +174,12 @@ module.exports = async ({ github, context, core }) => {
     if (pr.isDraft || pr.author?.__typename === 'Bot' || TRUSTED_ASSOCIATIONS.has(pr.authorAssociation)) return;
     if (Date.parse(pr.createdAt) < LARGE_PR_SINCE || pr.additions + pr.deletions <= LARGE_PR_LINES) return;
     const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pr.number, per_page: 100 });
-    if (comments.some((c) => c.body?.includes(LARGE_PR_MARKER))) return;
+    if (comments.some((c) => c.user?.type === 'Bot' && c.body?.includes(LARGE_PR_MARKER))) return;
     const lines = pr.additions + pr.deletions;
     await scheduledWrite('draft large PR', `move PR #${pr.number} to draft (${lines} lines, ${pr.authorAssociation})`, async () => {
       await github.graphql(DRAFT_MUTATION, { id: pr.id });
       await comment(pr.number, LARGE_PR_MESSAGE);
     });
-  }
-
-  async function onIssueComment() {
-    const { issue, comment: reply } = context.payload;
-    if (issue.pull_request || reply.user.login !== issue.user.login) return;
-    if (issue.labels.some((l) => l.name === 'needs-info')) await removeLabel(issue.number, 'needs-info');
   }
 
   const prExempt = (pr) =>
@@ -220,10 +215,19 @@ module.exports = async ({ github, context, core }) => {
     }
 
     if (labelNames(pr).includes(TLDR_LABEL)) {
-      await scheduledWrite('reopen PR (TL;DR)', `reopen PR #${pr.number}`, async () => {
-        if (pr.state === 'CLOSED') await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: 'open' });
+      // Reopen only a PR that triage itself closed. If a maintainer closed or reopened it since,
+      // the label is stale: drop it and leave the PR as the maintainer left it.
+      let closedByTriage = false;
+      if (pr.state === 'CLOSED') {
+        const events = await github.paginate(github.rest.issues.listEvents, { owner, repo, issue_number: pr.number, per_page: 100 });
+        const lastClose = events.filter((e) => e.event === 'closed').pop();
+        closedByTriage = lastClose?.actor?.type === 'Bot';
+      }
+      await scheduledWrite('reopen PR (TL;DR)', `${closedByTriage ? 'reopen' : 'clear needs-tldr from'} PR #${pr.number}`, async () => {
+        if (closedByTriage) await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: 'open' });
         await removeLabel(pr.number, TLDR_LABEL);
       });
+      if (pr.state === 'CLOSED' && !closedByTriage) return;
     } else if (pr.state === 'CLOSED') {
       return;
     }
@@ -244,8 +248,10 @@ module.exports = async ({ github, context, core }) => {
   }
 
   function prIdleDays(pr, now) {
+    // A commit can predate the PR; the clock never starts before the PR was opened.
     const last = pr.commits.nodes[0]?.commit.committedDate;
-    return last ? (now - Date.parse(last)) / DAY_MS : 0;
+    const since = Math.max(Date.parse(pr.createdAt), last ? Date.parse(last) : 0);
+    return (now - since) / DAY_MS;
   }
 
   function prCloseReason(pr, now) {
@@ -280,7 +286,7 @@ module.exports = async ({ github, context, core }) => {
     const lines = new Map();
     for (const r of releases) {
       const m = /^v(\d+)\.(\d+)\.(\d+)$/.exec(r.tag_name);
-      if (!m || r.draft || !r.published_at) continue;
+      if (!m || r.draft || r.prerelease || !r.published_at) continue;
       const key = `${m[1]}.${m[2]}`;
       const at = Date.parse(r.published_at);
       const known = lines.get(key);
@@ -374,7 +380,6 @@ module.exports = async ({ github, context, core }) => {
       .write();
   }
 
-  if (context.eventName === 'issue_comment') return onIssueComment();
   if (context.eventName === 'pull_request_target') return onPullRequest();
   return daily();
 };
