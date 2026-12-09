@@ -18,3 +18,8 @@ fn mount_help_exits_successfully() {
         );
     }
 }
+
+#[test]
+fn preflight_red_probe() {
+    let unused = 1;
+}
