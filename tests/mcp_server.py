@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from collections import Counter
+import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
@@ -483,9 +484,21 @@ def serve_stdio():
         exit_marker.touch()
 
 
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    """HTTPServer.server_bind calls socket.getfqdn(), a reverse-DNS lookup that
+    can stall for many seconds on hosted macOS runners. The fixture only ever
+    binds 127.0.0.1, so it skips the lookup."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 if __name__ == "__main__":
     if "--http" in sys.argv:
-        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        with LoopbackHTTPServer(("127.0.0.1", 0), Handler) as server:
             print(server.server_port, flush=True)
             server.serve_forever()
     else:
