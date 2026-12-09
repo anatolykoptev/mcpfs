@@ -1061,6 +1061,13 @@ pub(crate) async fn catalog(
     let directory_read =
         skill_settings.and_then(|settings| settings.get("directoryRead")?.as_bool()) == Some(true);
     add_skills(client, &mut paths, &skills, directory_read).await?;
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|desc| desc["name"].as_str())
+        .collect();
+    for pattern in tool_filter.unmatched_deny(&names) {
+        crate::report(format_args!("--deny-tool {pattern:?} matches no tool"));
+    }
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
         if tool_filter.includes(name, &desc) {

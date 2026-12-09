@@ -39,6 +39,26 @@ pub use tool::{Descriptor, SearchRow, input as tool_input};
 pub const ROOT: u64 = tree::ROOT;
 pub const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for `--request-timeout`: a typo must not mean "never".
+pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
+/// The option text every mount adapter prints under its own synopsis: one copy, so the
+/// adapters cannot drift apart.
+pub const MOUNT_OPTIONS_HELP: &str = "\
+--request-timeout SECONDS sets the resource and tool request timeout (default 5 seconds, at most
+3600). Within a named server's options it overrides the mount default for that server.
+--tool-timeout is a deprecated alias of --request-timeout.
+--policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
+--policy-timeout SECONDS sets its time limit, up to 300 seconds (default 5).
+--bearer-token-file PATH (Linux and macOS) reads the token from a file (mode 0600, owned by the
+running user) on every request, so a rotated token needs no remount. Prefer it to
+--bearer-token-env: an environment variable is inherited by every child process and readable
+through /proc/PID/environ. A server takes at most one of --bearer-token-env, --bearer-token-file
+and --bearer-token-command.
+Tool filters per server: [--allow-tool PATTERN]... [--deny-tool PATTERN]... [--read-only-tools]
+--exclude-tool is a deprecated alias of --deny-tool. A deny pattern that matches no tool is
+reported at startup.
+In a named mount, --command consumes arguments up to the next --server.";
+
 const MAX_OBSERVED_MIME_BYTES: usize = 1024 * 1024;
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -53,7 +73,45 @@ pub fn set_diagnostic_sink(sink: DiagnosticSink) {
     let _ = DIAGNOSTIC_SINK.set(sink);
 }
 
+#[cfg(test)]
+thread_local! {
+    static CAPTURED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Collect this thread's diagnostics while a test runs (current-thread runtimes only).
+#[cfg(test)]
+struct Captured;
+
+#[cfg(test)]
+impl Captured {
+    fn start() -> Self {
+        CAPTURED.with(|lines| *lines.borrow_mut() = Some(Vec::new()));
+        Self
+    }
+
+    fn lines(&self) -> Vec<String> {
+        CAPTURED.with(|lines| lines.borrow().clone().unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+impl Drop for Captured {
+    fn drop(&mut self) {
+        CAPTURED.with(|lines| *lines.borrow_mut() = None);
+    }
+}
+
 fn report(args: std::fmt::Arguments<'_>) {
+    #[cfg(test)]
+    if CAPTURED.with(|lines| {
+        lines
+            .borrow_mut()
+            .as_mut()
+            .map(|lines| lines.push(args.to_string()))
+            .is_some()
+    }) {
+        return;
+    }
     #[cfg(any(windows, target_os = "macos"))]
     if let Some(sink) = DIAGNOSTIC_SINK.get() {
         sink(format_args!("mcpfs: {args}"));
@@ -861,5 +919,89 @@ mod tests {
         assert!(detached < latest);
         assert_eq!(handles.observed[&ino].modified, latest);
         assert_eq!(handles.observed[&ino].size, 2);
+    }
+
+    fn fixture_args(extra: &[&str]) -> Vec<std::ffi::OsString> {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let mut args: Vec<std::ffi::OsString> = ["stdio://", "/mount"].map(Into::into).into();
+        args.extend(extra.iter().map(std::ffi::OsString::from));
+        args.extend([
+            "--".into(),
+            "python3".into(),
+            fixture.into(),
+            "--modern".into(),
+        ]);
+        args
+    }
+
+    async fn read_all(vfs: &Vfs, ino: u64) -> Vec<u8> {
+        let opened = vfs.open(ino).await.unwrap();
+        let bytes = vfs.read(ino, opened.fh, 0, u32::MAX).unwrap();
+        bytes.as_ref().to_vec()
+    }
+
+    #[tokio::test]
+    async fn excluded_tool_cannot_be_looked_up_opened_listed_or_invoked() {
+        let args = fixture_args(&["--exclude-tool", "rpc_error", "--exclude-tool", "lookup"]);
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("mcpfs"), None)
+            .await
+            .unwrap();
+        let tools = vfs.lookup(ROOT, OsStr::new("tools")).unwrap().ino;
+        for name in ["rpc_error", "lookup"] {
+            assert_eq!(
+                vfs.lookup(tools, OsStr::new(name)).err(),
+                Some(FsError::NotFound)
+            );
+        }
+        let listed: Vec<_> = vfs
+            .readdir(tools, 0)
+            .unwrap()
+            .map(|entry| entry.name.to_owned())
+            .collect();
+        assert!(
+            !listed.iter().any(|n| n == "rpc_error" || n == "lookup"),
+            "{listed:?}"
+        );
+        // Invocation resolves an inode to its tool, and an excluded tool has no inode.
+        // The kept tools still work end to end through the same path.
+        let kept = vfs.lookup(tools, OsStr::new("do_stuff")).unwrap().ino;
+        let opened = vfs.open(kept).await.unwrap();
+        let output = vfs.invoke(kept, opened.fh, Map::new()).await.unwrap();
+        assert_ne!(output.status, ToolStatus::Error);
+        // The search index is built from the same tree, so it cannot advertise them either.
+        let search = vfs.lookup(ROOT, OsStr::new("search")).unwrap().ino;
+        let script = String::from_utf8(read_all(&vfs, search).await).unwrap();
+        assert!(script.contains("do_stuff"));
+        assert!(
+            !script.contains("rpc_error"),
+            "search index lists an excluded tool"
+        );
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_deny_pattern_that_matches_nothing_is_reported() {
+        let captured = Captured::start();
+        let args = fixture_args(&["--deny-tool", "no_such_tool", "--deny-tool", "lookup"]);
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_vfs, sessions) = Vfs::connect(servers, MountOptions::posix("mcpfs"), None)
+            .await
+            .unwrap();
+        let lines = captured.lines();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("no_such_tool"))
+                .count(),
+            1,
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("lookup")),
+            "{lines:?}"
+        );
+        sessions.shutdown().await.unwrap();
     }
 }

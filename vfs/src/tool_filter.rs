@@ -13,6 +13,15 @@ impl ToolFilter {
             && (self.allow.is_empty() || self.allow.iter().any(|pattern| matches(pattern, name)))
             && !self.deny.iter().any(|pattern| matches(pattern, name))
     }
+
+    /// Deny patterns that match none of `names`: a typo there leaves a tool exposed.
+    pub(crate) fn unmatched_deny(&self, names: &[&str]) -> Vec<&str> {
+        self.deny
+            .iter()
+            .map(String::as_str)
+            .filter(|pattern| !names.iter().any(|name| matches(pattern, name)))
+            .collect()
+    }
 }
 
 fn matches(pattern: &str, name: &str) -> bool {
@@ -65,6 +74,19 @@ mod tests {
         ] {
             assert_eq!(matches(pattern, name), expected, "{pattern:?} / {name:?}");
         }
+    }
+
+    #[test]
+    fn unmatched_deny_lists_only_patterns_that_match_no_name() {
+        let filter = ToolFilter {
+            deny: ["lookup", "no_such_tool", "bad_*", "wr?te"]
+                .map(String::from)
+                .into(),
+            ..ToolFilter::default()
+        };
+        let names = ["lookup", "bad_one", "read"];
+        assert_eq!(filter.unmatched_deny(&names), ["no_such_tool", "wr?te"]);
+        assert!(ToolFilter::default().unmatched_deny(&names).is_empty());
     }
 
     #[test]
