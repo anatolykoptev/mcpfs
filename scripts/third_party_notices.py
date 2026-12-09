@@ -38,8 +38,9 @@ license and the license files shipped in its package. Neither executable links
 GPL code. oxmcp's own code is under the Apache License 2.0 in LICENSE, with
 the attribution in NOTICE.
 
-The complete source of each release, with every Rust dependency, is
-oxmcp-VERSION-source.zip on https://github.com/anatolykoptev/oxmcp/releases.
+The source of each release is the matching tag on
+https://github.com/anatolykoptev/oxmcp; the Rust dependencies are pinned by its
+Cargo.lock.
 """
 WINFSP = "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp"
 LICENSE_FILE = re.compile(r"^(licen[cs]e|copying|notice|unlicense|copyright)", re.I)
@@ -110,7 +111,7 @@ def main(src, out, target):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--target", choices=(WINDOWS, MACOS), default=WINDOWS, metavar="TRIPLE",
+    parser.add_argument("--target", default=WINDOWS, metavar="TRIPLE",
                         help="release target (default: %(default)s)")
     parser.add_argument("source_dir", metavar="SOURCE_DIR")
     parser.add_argument("output_file", metavar="OUTPUT_FILE")

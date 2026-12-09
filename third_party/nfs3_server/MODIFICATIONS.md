@@ -13,3 +13,4 @@ Source is the [crates.io release](https://crates.io/crates/nfs3_server/0.11.1), 
 - Read-only exports validate mutation arguments before returning the procedure-specific ROFS result. Invalid arguments receive RPC GARBAGE_ARGS. Valid arguments never reach a filesystem mutation or file handle lookup on a read-only export.
 - Removed dead commented-out code from the READDIRPLUS and filesystem utility implementations.
 - Connection deadline tests use Tokio's virtual clock.
+- `NfsReadFileSystem::scope_request` wraps the handling of every NFS call (not MOUNT or portmap), so an adapter can give all the steps of one call, such as the parent `getattr`, the `lookup` and the child `getattr` of a LOOKUP, one catalog snapshot. The default runs the call unchanged; `ReadOnlyAdapter` forwards it.

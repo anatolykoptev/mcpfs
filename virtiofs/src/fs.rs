@@ -11,7 +11,7 @@ use fuse_backend_rs::api::filesystem::{
     ZeroCopyWriter,
 };
 use oxmcp_ioctl::{Ioctls, errno, listxattr};
-use oxmcp_vfs::{Attr, FileKind, FsError, Vfs};
+use oxmcp_vfs::{Attr, FileKind, FsError, Vfs, View};
 use tokio::runtime::Handle;
 
 const TTL: Duration = Duration::from_secs(1);
@@ -83,16 +83,22 @@ impl GuestFs {
         stat
     }
 
-    pub(crate) fn check_open(&self, header: &InHeader, flags: u32) -> Result<(), i32> {
+    pub(crate) fn check_open(&self, view: &View, header: &InHeader, flags: u32) -> Result<(), i32> {
         if flags & (libc::O_ACCMODE | libc::O_TRUNC) as u32 != libc::O_RDONLY as u32 {
             return Err(libc::EROFS);
         }
-        self.access(&Context::from(header), header.nodeid, libc::R_OK as u32)
-            .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))
+        self.checked_attr(
+            view,
+            &Context::from(header),
+            header.nodeid,
+            libc::R_OK as u32,
+        )
+        .map(drop)
+        .map_err(|error| error.raw_os_error().unwrap_or(libc::EIO))
     }
 
-    fn checked_attr(&self, ctx: &Context, inode: u64, mask: u32) -> io::Result<Attr> {
-        let attr = self.vfs.attr(inode, None).map_err(io_error)?;
+    fn checked_attr(&self, view: &View, ctx: &Context, inode: u64, mask: u32) -> io::Result<Attr> {
+        let attr = self.vfs.attr(view, inode, None).map_err(io_error)?;
         if mask & libc::W_OK as u32 != 0 {
             return Err(io::Error::from_raw_os_error(libc::EROFS));
         }
@@ -113,8 +119,8 @@ impl GuestFs {
         Ok(attr)
     }
 
-    pub(crate) async fn open_file(&self, inode: u64) -> Result<OpenOut, i32> {
-        let open = self.vfs.open(inode).await.map_err(errno)?;
+    pub(crate) async fn open_file(&self, view: &View, inode: u64) -> Result<OpenOut, i32> {
+        let open = self.vfs.open(view, inode).await.map_err(errno)?;
         let flags = if open.immutable {
             OpenOptions::KEEP_CACHE
         } else {
@@ -139,10 +145,11 @@ impl FileSystem for GuestFs {
     }
 
     fn lookup(&self, ctx: &Context, parent: u64, name: &CStr) -> io::Result<Entry> {
-        self.access(ctx, parent, libc::X_OK as u32)?;
+        let view = self.vfs.view();
+        self.checked_attr(&view, ctx, parent, libc::X_OK as u32)?;
         let attr = self
             .vfs
-            .lookup(parent, OsStr::from_bytes(name.to_bytes()))
+            .lookup(&view, parent, OsStr::from_bytes(name.to_bytes()))
             .map_err(io_error)?;
         Ok(Entry {
             inode: attr.ino,
@@ -159,12 +166,16 @@ impl FileSystem for GuestFs {
         inode: u64,
         handle: Option<u64>,
     ) -> io::Result<(stat64, Duration)> {
-        let attr = self.vfs.attr(inode, handle).map_err(io_error)?;
+        let attr = self
+            .vfs
+            .attr(&self.vfs.view(), inode, handle)
+            .map_err(io_error)?;
         Ok((self.stat(attr), TTL))
     }
 
     fn access(&self, ctx: &Context, inode: u64, mask: u32) -> io::Result<()> {
-        self.checked_attr(ctx, inode, mask).map(drop)
+        self.checked_attr(&self.vfs.view(), ctx, inode, mask)
+            .map(drop)
     }
 
     fn read(
@@ -180,7 +191,7 @@ impl FileSystem for GuestFs {
     ) -> io::Result<usize> {
         let bytes = self
             .vfs
-            .read(inode, handle, offset, size)
+            .read(&self.vfs.view(), inode, handle, offset, size)
             .map_err(io_error)?;
         writer.write_all(bytes.as_ref())?;
         Ok(bytes.as_ref().len())
@@ -201,7 +212,7 @@ impl FileSystem for GuestFs {
     }
 
     fn opendir(&self, ctx: &Context, inode: u64, _: u32) -> io::Result<(Option<u64>, OpenOptions)> {
-        let attr = self.checked_attr(ctx, inode, libc::R_OK as u32)?;
+        let attr = self.checked_attr(&self.vfs.view(), ctx, inode, libc::R_OK as u32)?;
         if attr.kind != FileKind::Directory {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
@@ -221,10 +232,11 @@ impl FileSystem for GuestFs {
         offset: u64,
         add: &mut dyn FnMut(DirEntry<'_>) -> io::Result<usize>,
     ) -> io::Result<()> {
-        self.access(ctx, inode, libc::R_OK as u32)?;
+        let view = self.vfs.view();
+        self.checked_attr(&view, ctx, inode, libc::R_OK as u32)?;
         let offset =
             usize::try_from(offset).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-        let entries = self.vfs.readdir(inode, offset).map_err(io_error)?;
+        let entries = view.readdir(inode, offset).map_err(io_error)?;
         for entry in entries {
             let kind = match entry.kind {
                 FileKind::Directory => libc::DT_DIR,
@@ -250,9 +262,10 @@ impl FileSystem for GuestFs {
         name: &CStr,
         size: u32,
     ) -> io::Result<GetxattrReply> {
+        let view = self.vfs.view();
         let bytes = self
             .vfs
-            .getxattr(inode, OsStr::from_bytes(name.to_bytes()))
+            .getxattr(&view, inode, OsStr::from_bytes(name.to_bytes()))
             .map_err(io_error)?;
         let len = check_xattr(&bytes, size)?;
         Ok(if size == 0 {
@@ -263,7 +276,8 @@ impl FileSystem for GuestFs {
     }
 
     fn listxattr(&self, _: &Context, inode: u64, size: u32) -> io::Result<ListxattrReply> {
-        let bytes = listxattr(&self.vfs, inode).map_err(io::Error::from_raw_os_error)?;
+        let bytes =
+            listxattr(&self.vfs, &self.vfs.view(), inode).map_err(io::Error::from_raw_os_error)?;
         let len = check_xattr(&bytes, size)?;
         Ok(if size == 0 {
             ListxattrReply::Count(len)

@@ -67,6 +67,17 @@ pub trait NfsReadFileSystem: Send + Sync {
         true
     }
 
+    /// Runs the handling of one NFS call. The filesystem trait methods a call makes (`getattr`,
+    /// `lookup`, `readdirplus`, ...) all run inside `request`, so an implementation can establish
+    /// per-call state around it, for example a catalog snapshot that every step of the call
+    /// shares. The default runs `request` unchanged.
+    fn scope_request<F>(&self, request: F) -> impl Future<Output = F::Output> + Send
+    where
+        F: Future + Send,
+    {
+        request
+    }
+
     /// Look up the id of a path in a directory
     ///
     /// i.e. given a directory dir/ containing a file `a.txt`

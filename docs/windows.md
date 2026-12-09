@@ -3,6 +3,68 @@
 
 OxMCP's native Windows adapter, which comes from mcpmount, is built on [WinFsp](https://github.com/winfsp/winfsp) (Windows File System Proxy, Copyright (C) Bill Zissimopoulos) and added to the openai/mcpfs code. The Linux adapters (FUSE and virtio-fs) use the upstream layout, scripts and ioctl ABI.
 
+**Status: unverified.** The Windows adapter comes from mcpmount. The OxMCP CI does not yet build or run it, and this project has not run the live WinFsp tests on a Windows machine. Treat it as a source build for evaluation.
+
+## Install and quick start
+
+Install the [WinFsp 2.x runtime](https://winfsp.dev/rel/), stable Rust with the MSVC toolchain, Visual Studio C++ Build Tools, and LLVM. Build both executables and keep `oxmcp.exe` and `oxmcp-tool.exe` in the same directory.
+
+```powershell
+$env:LIBCLANG_PATH = 'C:\Program Files\LLVM\bin'
+cargo build --locked --release -p oxmcp -p oxmcp-tool
+.\target\release\oxmcp.exe mount https://developers.openai.com/mcp M:
+```
+
+Use a free drive letter or a new directory inside an existing directory on NTFS. The volume is read-only and the mount runs in the foreground. Press Ctrl+C to unmount. Run tools from a second terminal in the same Windows session.
+
+```powershell
+& 'M:\tools\search_openai_docs' --query 'Responses API streaming' --limit=1
+& 'M:\tools\list_api_endpoints' --help
+```
+
+```bash
+/m/tools/search_openai_docs --query 'Responses API streaming' --limit=1
+/m/tools/list_api_endpoints --help
+```
+
+Use `CreateNoWindow` in PowerShell to run the mount in the background without opening a console window. This example uses the bundled test server and Python 3.11. Run it from the repository root with `M:` free.
+
+```powershell
+$start = [Diagnostics.ProcessStartInfo]::new()
+$start.FileName = (Resolve-Path '.\target\release\oxmcp.exe').Path
+$start.Arguments = 'mount stdio:// M: -- py -3.11 -X utf8 tests\mcp_server.py'
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$mount = [Diagnostics.Process]::Start($start)
+
+try {
+    $ready = [Diagnostics.Stopwatch]::StartNew()
+    while (-not (Test-Path -LiteralPath 'M:\search.exe')) {
+        if ($mount.HasExited) { throw "Mount exited with code $($mount.ExitCode)" }
+        if ($ready.Elapsed.TotalSeconds -ge 30) { throw 'Mount readiness timed out' }
+        Start-Sleep -Milliseconds 100
+    }
+
+    # Run tools here while the mount is ready.
+    & $start.FileName unmount $mount.Id
+    if ($LASTEXITCODE -ne 0) { throw "Unmount failed with code $LASTEXITCODE" }
+    if (-not $mount.WaitForExit(10000)) { throw 'Mount shutdown timed out' }
+    if ($mount.ExitCode -ne 0) { throw "Mount exited with code $($mount.ExitCode)" }
+} finally {
+    if (-not $mount.HasExited) {
+        $mount.Kill()
+        [void]$mount.WaitForExit(5000)
+    }
+    $mount.Dispose()
+}
+```
+
+Tools and search use `.exe` files. Names are case-insensitive, Windows-reserved names and characters are escaped, and merged names use `~` between the server and the name. Extended-attribute metadata is unavailable on Windows. Run a tool with `--help` for its arguments. The sections below describe Windows naming, mount options, and limits.
+
+In cmd.exe use `tools\foo.exe`. In Git Bash use `./tools/foo.exe`. In a local test by the mcpmount author with default settings, two command-line coding tools, one using `pwsh` in its default Windows sandbox and one using Git Bash, found the mounted tools, read their `--help`, and ran them.
+
+For positional JSON, PowerShell 7.3 and later with default settings accept `'{"foo":17}'`. Windows PowerShell 5.1, PowerShell 7.0 to 7.2 with default settings, and later versions with `$PSNativeCommandArgumentPassing = 'Legacy'` need the inner quotes escaped when passing the argument to a native executable, as in `& 'M:\tools\do_stuff.exe' '{\"foo\":17}'` with the test server.
+
 ## Pieces
 
 | Piece | Linux | Windows |
@@ -25,13 +87,13 @@ oxmcp mount M: --server docs https://developers.openai.com/mcp --server local st
 - The examples assume the directory with `oxmcp.exe` is on `PATH`. From that directory, PowerShell runs it as `.\oxmcp.exe`. Keep `oxmcp-tool.exe` next to `oxmcp.exe`.
 - The mountpoint is a free drive letter (`M:`) or a directory path on a local NTFS volume that does not exist yet and whose parent exists. WinFsp creates and removes the directory.
 - The mount is read-only and runs in the foreground. Ctrl+C, closing the console, or running `oxmcp unmount PID` in the same Windows session requests an orderly unmount. The stop pipe accepts requests from the mounting user. The client retries a busy or disconnected pipe within a two-second deadline and verifies the server PID on each connection. Shutdown cancels discovery or running calls, allows up to one second for tool handles to close, and closes MCP sessions. The adapter queues its readiness message and PID for stderr. A reported write failure triggers cleanup. An unread stderr pipe can delay or drop diagnostics while filesystem operations and shutdown continue. WinFsp removes the volume if the daemon is forcibly terminated.
-- Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`. `--request-timeout SECONDS` sets the default timeout for `resources/read` and `tools/call` (5 seconds). Put it directly after `mount` in either form, after the mountpoint in the single-server form, or between the mountpoint and the first `--server` in the named form. Within a named server's options, put the flag before `--command` to override the default for that server. A timeout result is returned at the deadline. If the client has already queued the request, it then tries to send a cancellation notification in the background for up to two seconds.
+- Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`; see [Linux](linux.md#mount-multiple-servers) for their placement. A timed-out request returns at the deadline; if the client has already queued it, it then tries to send a cancellation in the background for up to two seconds.
 - The security descriptor grants the mounting user read and execute access and SYSTEM read access. An OWNER RIGHTS entry keeps opens with `MAXIMUM_ALLOWED` read-only.
 - Stdio servers are resolved on Windows through `PATH` and `PATHEXT`, so `npx`, `uvx` and other `.cmd` launchers work. `PATHEXT` also applies to an explicit path without an extension. Batch launcher paths preserve literal percent signs. Child processes start without a console window and run in a kill-on-close Job Object. Shutdown terminates the whole job if the stdio process takes more than three seconds to exit gracefully.
-- An HTTP server can use `--bearer-token-command PROGRAM` to refresh its bearer token. Put it after the URI and mountpoint, or in one named server's options. The program takes no arguments or stdin and prints a token or `{"token":"…","expires_in":SECONDS}`. Credential helpers use the same executable resolution as stdio and run without a console window. Resolution counts toward the ten-second deadline. Helpers do not inherit `OXMCP_BEARER_TOKEN`, `MCPFS_BEARER_TOKEN` or any variables named by `--bearer-token-env` for the mount. Closing their Job Object stops remaining child processes on exit, timeout or cancellation. The mount reads up to 64 KiB of stdout and discards stderr so credentials written there stay out of diagnostics.
+- A `--bearer-token-command` program uses the same executable resolution as stdio servers (`PATH` and `PATHEXT`), runs without a console window, and counts the resolution toward its deadline. Closing its Job Object stops remaining child processes on exit, timeout or cancellation. Its other rules are in [Security](security.md#bearer-token-command).
 - Streamable HTTP accepts the JSON and SSE media types case-insensitively, with parameters allowed. The mount uses at least one second for server-specified SSE reconnect delays. If an SSE reconnect still receives HTTP 401 after the credential helper refreshes the token and retries the GET, the mount continues reconnecting with backoff. An HTTP 404 on an SSE GET with a session ID ends recovery of that stream. Mounts leave automatic creation of replacement HTTP sessions disabled to avoid replaying tool calls.
-- Put `--policy-command PROGRAM` after `mount` and before the URI or mountpoint to check every tool call. The same process handling applies. The policy reads one JSON document on stdin, bounded to 8 MiB including the call metadata. The complete write and a successful exit must finish within five seconds by default. Add `--policy-timeout SECONDS` with the policy command to change the limit. Fractional seconds are allowed up to 300. On a nonzero exit the first line of stdout can explain the denial. The mounting process's bearer-token variables are removed from the policy environment.
-- Put `--allow-tool PATTERN`, `--deny-tool PATTERN` and `--read-only-tools` after the mountpoint and before `--`, or after a named server's URI and before `--command`.
+- A `--policy-command` program gets the same process handling. Its rules are in [Security](security.md#tool-call-policy).
+- Tool filters are described in [Security](security.md#tool-filters).
 - After the 10-second discovery probe times out, a successful legacy `initialize` can still establish a session. If a stdio server rejects `initialize`, the client waits up to 30 seconds for an outstanding discovery reply, within the 120-second connection deadline. It reuses a successful reply to establish the session on the same connection. When connection negotiation fails, a late discovery error is included in its diagnostic. For Streamable HTTP, an `initialize` rejection ends negotiation.
 
 ## Layout and names

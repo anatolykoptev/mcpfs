@@ -410,8 +410,11 @@ pub(crate) async fn connect(
         }
         None => None,
     };
-    // A lost response must never cause this client to replay a side-effecting tool call.
-    config.reinit_on_expired_session = false;
+    // A POST the server refused with 404 was never dispatched, so rmcp sends it again after a new
+    // `initialize`: a restarted stateful server is reached again. A POST whose response was lost
+    // (stream broke after dispatch) is failed, never replayed: a side-effecting tool call must not
+    // run twice. vfs/tests/session_recovery.rs proves both.
+    config.reinit_on_expired_session = true;
     let transport = StreamableHttpClientTransport::with_client(
         crate::http::BoundedHttpClient::new(token_source)?,
         config,
@@ -1806,22 +1809,32 @@ mod tests {
             crate::Vfs::connect(servers, crate::MountOptions::posix("oxmcp-tool"), None)
                 .await
                 .unwrap();
-        let tools = vfs.lookup(ROOT, "tools".as_ref()).unwrap().ino;
-        let tool = vfs.lookup(tools, "do_stuff".as_ref()).unwrap().ino;
-        let fh = vfs.open(tool).await.unwrap().fh;
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, "tools".as_ref()).unwrap().ino;
+        let tool = vfs.lookup(&view, tools, "do_stuff".as_ref()).unwrap().ino;
+        let fh = vfs.open(&view, tool).await.unwrap().fh;
         assert_eq!(
-            vfs.invoke(tool, fh, Map::new()).await.unwrap().status,
+            vfs.invoke(&view, tool, fh, Map::new())
+                .await
+                .unwrap()
+                .status,
             ToolStatus::Json
         );
 
         set_tokens("rotated");
         assert_eq!(
-            vfs.invoke(tool, fh, Map::new()).await.unwrap().status,
+            vfs.invoke(&view, tool, fh, Map::new())
+                .await
+                .unwrap()
+                .status,
             ToolStatus::Json
         );
         std::fs::write(&server_token, "always-rejected").unwrap();
         assert_eq!(
-            vfs.invoke(tool, fh, Map::new()).await.unwrap().status,
+            vfs.invoke(&view, tool, fh, Map::new())
+                .await
+                .unwrap()
+                .status,
             ToolStatus::Error
         );
         assert_eq!(
@@ -1955,12 +1968,13 @@ if mode >= 3:
             crate::Vfs::connect(servers, crate::MountOptions::posix("oxmcp-tool"), None)
                 .await
                 .unwrap();
-        let server = vfs.lookup(ROOT, "fixture".as_ref()).unwrap().ino;
-        let tools = vfs.lookup(server, "tools".as_ref()).unwrap().ino;
-        let ino = vfs.lookup(tools, "do_stuff".as_ref()).unwrap().ino;
-        let fh = vfs.open(ino).await.unwrap().fh;
+        let view = vfs.view();
+        let server = vfs.lookup(&view, ROOT, "fixture".as_ref()).unwrap().ino;
+        let tools = vfs.lookup(&view, server, "tools".as_ref()).unwrap().ino;
+        let ino = vfs.lookup(&view, tools, "do_stuff".as_ref()).unwrap().ino;
+        let fh = vfs.open(&view, ino).await.unwrap().fh;
         let arguments = |mode: i32| Map::from_iter([("foo".into(), mode.into())]);
-        let allowed = vfs.invoke(ino, fh, arguments(1)).await.unwrap();
+        let allowed = vfs.invoke(&view, ino, fh, arguments(1)).await.unwrap();
         assert_eq!(allowed.status, ToolStatus::Json);
         let input: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("input")).unwrap()).unwrap();
@@ -1971,7 +1985,7 @@ if mode >= 3:
                 "tool": "do_stuff", "arguments": {"foo": 1}
             })
         );
-        let denied = vfs.invoke(ino, fh, arguments(2)).await.unwrap();
+        let denied = vfs.invoke(&view, ino, fh, arguments(2)).await.unwrap();
         assert_eq!(denied.status, ToolStatus::Error);
         assert_eq!(
             denied.bytes,
@@ -1982,12 +1996,13 @@ if mode >= 3:
             let (cancel, cancelled) = oneshot::channel();
             let call = {
                 let vfs = vfs.clone();
+                let view = view.clone();
                 tokio::spawn(async move {
                     if mode == 3 {
-                        vfs.invoke_cancellable(ino, fh, arguments(mode), cancelled)
+                        vfs.invoke_cancellable(&view, ino, fh, arguments(mode), cancelled)
                             .await
                     } else {
-                        vfs.invoke(ino, fh, arguments(mode)).await
+                        vfs.invoke(&view, ino, fh, arguments(mode)).await
                     }
                 })
             };
@@ -2457,9 +2472,13 @@ if mode >= 3:
             let mut options = crate::MountOptions::posix("oxmcp-tool");
             options.request_timeout = Duration::from_millis(250);
             let (vfs, sessions) = crate::Vfs::connect(servers, options, None).await.unwrap();
-            let tools = vfs.lookup(ROOT, OsStr::new("tools")).unwrap().ino;
-            let tool = vfs.lookup(tools, OsStr::new("do_stuff")).unwrap().ino;
-            let opened = vfs.open(tool).await.unwrap();
+            let view = vfs.view();
+            let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+            let tool = vfs
+                .lookup(&view, tools, OsStr::new("do_stuff"))
+                .unwrap()
+                .ino;
+            let opened = vfs.open(&view, tool).await.unwrap();
             let (start, started) = oneshot::channel();
             let (release, blocked) = oneshot::channel::<()>();
             let worker = tokio::task::spawn_blocking(move || {
@@ -2473,7 +2492,7 @@ if mode >= 3:
             let (_cancel, cancelled) = oneshot::channel();
             let result = timeout(
                 Duration::from_secs(1),
-                vfs.invoke_cancellable(tool, opened.fh, Map::new(), cancelled),
+                vfs.invoke_cancellable(&view, tool, opened.fh, Map::new(), cancelled),
             )
             .await;
             release.send(()).unwrap();
@@ -2513,18 +2532,19 @@ if mode >= 3:
         let mut options = MountOptions::posix("oxmcp-tool");
         options.request_timeout = default;
         let (vfs, sessions) = Vfs::connect(servers, options, None).await.unwrap();
+        let view = vfs.view();
         let lookup = |components: &[&str]| {
             components.iter().fold(ROOT, |parent, name| {
-                vfs.lookup(parent, OsStr::new(name)).unwrap().ino
+                vfs.lookup(&view, parent, OsStr::new(name)).unwrap().ino
             })
         };
         let short_tool = lookup(&["short", "tools", "do_stuff"]);
         let long_tool = lookup(&["long", "tools", "do_stuff"]);
-        let short_handle = vfs.open(short_tool).await.unwrap().fh;
-        let long_handle = vfs.open(long_tool).await.unwrap().fh;
+        let short_handle = vfs.open(&view, short_tool).await.unwrap().fh;
+        let long_handle = vfs.open(&view, long_tool).await.unwrap().fh;
         let (short_call, long_call) = tokio::join!(
-            vfs.invoke(short_tool, short_handle, Map::new()),
-            vfs.invoke(long_tool, long_handle, Map::new()),
+            vfs.invoke(&view, short_tool, short_handle, Map::new()),
+            vfs.invoke(&view, long_tool, long_handle, Map::new()),
         );
         let short_call = short_call.unwrap();
         assert_eq!(short_call.status, ToolStatus::Error);
@@ -2541,12 +2561,14 @@ if mode >= 3:
 
         let short_resource = lookup(&["short", "resources", "cache", "fixture", "default"]);
         let long_resource = lookup(&["long", "resources", "cache", "fixture", "default"]);
-        let (short_read, long_read) =
-            tokio::join!(vfs.open(short_resource), vfs.open(long_resource));
+        let (short_read, long_read) = tokio::join!(
+            vfs.open(&view, short_resource),
+            vfs.open(&view, long_resource)
+        );
         assert_eq!(short_read.err(), Some(FsError::Io));
         let long_read = long_read.unwrap();
         assert_eq!(
-            vfs.read(long_resource, long_read.fh, 0, 1)
+            vfs.read(&view, long_resource, long_read.fh, 0, 1)
                 .unwrap()
                 .as_ref(),
             b"1"
@@ -2564,21 +2586,28 @@ if mode >= 3:
             crate::Vfs::connect(servers, crate::MountOptions::posix("oxmcp-tool"), None)
                 .await
                 .unwrap();
+        let view = vfs.view();
         let lookup = |components: &[&str]| {
             components.iter().fold(ROOT, |parent, name| {
-                vfs.lookup(parent, std::ffi::OsStr::new(name)).unwrap().ino
+                vfs.lookup(&view, parent, std::ffi::OsStr::new(name))
+                    .unwrap()
+                    .ino
             })
         };
         let resource = lookup(&["resources", "cache", "fixture", "default"]);
-        let open = vfs.open(resource).await.unwrap();
-        assert_eq!(vfs.read(resource, open.fh, 0, 1).unwrap().as_ref(), b"1");
+        let open = vfs.open(&view, resource).await.unwrap();
+        assert_eq!(
+            vfs.read(&view, resource, open.fh, 0, 1).unwrap().as_ref(),
+            b"1"
+        );
         assert!(vfs.release(resource, open.fh));
 
         let tool = lookup(&["tools", "do_stuff"]);
-        let handle = vfs.open(tool).await.unwrap().fh;
+        let handle = vfs.open(&view, tool).await.unwrap().fh;
         let call = {
             let vfs = vfs.clone();
-            tokio::spawn(async move { vfs.invoke(tool, handle, Map::new()).await })
+            let view = view.clone();
+            tokio::spawn(async move { vfs.invoke(&view, tool, handle, Map::new()).await })
         };
         let marker = timeout(Duration::from_secs(3), lines.next_line()).await;
         assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
@@ -2586,8 +2615,11 @@ if mode >= 3:
         assert!(matches!(call.await, Err(error) if error.is_cancelled()));
         assert!(vfs.release(tool, handle));
 
-        let open = vfs.open(resource).await.unwrap();
-        assert_eq!(vfs.read(resource, open.fh, 0, 1).unwrap().as_ref(), b"2");
+        let open = vfs.open(&view, resource).await.unwrap();
+        assert_eq!(
+            vfs.read(&view, resource, open.fh, 0, 1).unwrap().as_ref(),
+            b"2"
+        );
         assert!(vfs.release(resource, open.fh));
         sessions.shutdown().await.unwrap();
     }

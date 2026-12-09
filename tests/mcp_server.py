@@ -5,6 +5,8 @@ import base64
 import hashlib
 import json
 import os
+import secrets
+import socket
 import sys
 import threading
 import time
@@ -275,6 +277,53 @@ def dispatch(method, params):
     raise KeyError(method)
 
 
+def flag_value(name):
+    return sys.argv[sys.argv.index(name) + 1]
+
+
+class Session:
+    """The one HTTP session id this process accepts.
+
+    Without --session per-process it is the constant "fixture" and a wrong id is 400. With it, the id is
+    random per process, and a request carrying any other id is 404, as a restarted stateful server answers.
+    """
+
+    per_process = "--session" in sys.argv and flag_value("--session") == "per-process"
+    lock = threading.Lock()
+    current = secrets.token_hex(8) if per_process else "fixture"
+
+    @classmethod
+    def issue(cls):
+        """The id `initialize` returns; a forgotten session gets a new one."""
+        with cls.lock:
+            if cls.current is None:
+                cls.current = secrets.token_hex(8)
+            return cls.current
+
+    @classmethod
+    def forget(cls):
+        with cls.lock:
+            cls.current = None
+
+    @classmethod
+    def accepts(cls, presented):
+        with cls.lock:
+            return cls.current is not None and presented == cls.current
+
+
+class DropAfterDispatch:
+    """--drop-after-dispatch sse|reset: break the response of the first tools/call, once."""
+
+    mode = flag_value("--drop-after-dispatch") if "--drop-after-dispatch" in sys.argv else None
+    lock = threading.Lock()
+
+    @classmethod
+    def take(cls):
+        with cls.lock:
+            mode, cls.mode = cls.mode, None
+            return mode
+
+
 class Handler(BaseHTTPRequestHandler):
     """Serve stateful Streamable HTTP with JSON and event-stream responses."""
 
@@ -300,7 +349,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.authorized():
             return
-        if self.path == "/mcp" and self.headers.get("Mcp-Session-Id") == "fixture":
+        if (
+            Session.per_process
+            and self.path == "/mcp"
+            and self.headers.get("Mcp-Session-Id")
+            and not Session.accepts(self.headers.get("Mcp-Session-Id"))
+        ):
+            self.refuse_get(404)
+            return
+        if self.path == "/mcp" and Session.accepts(self.headers.get("Mcp-Session-Id")):
             with self.replay_lock:
                 reply = self.replay.pop(self.headers.get("Last-Event-ID"), None)
             if reply is not None:
@@ -309,7 +366,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(b"data: " + reply + b"\n\n")
                 return
-        self.send_error(405)
+        self.refuse_get(405)
+
+    def refuse_get(self, status):
+        """Send the refusal; a Last-Event-ID resume GET also logs the status actually sent."""
+        if "--request-log" in sys.argv and self.headers.get("Last-Event-ID"):
+            with open(flag_value("--request-log"), "a") as log:
+                print("GET Last-Event-ID", status, file=log)
+        self.send_error(status)
 
     def do_DELETE(self):
         """Close the Streamable HTTP session."""
@@ -327,12 +391,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         method = req["method"]
-        if (
-            method not in {"server/discover", "initialize"}
-            and self.headers.get("Mcp-Session-Id") != "fixture"
+        if method not in {"server/discover", "initialize"} and not Session.accepts(
+            self.headers.get("Mcp-Session-Id")
         ):
-            self.send_error(400)
+            self.send_error(404 if Session.per_process else 400)
             return
+        if "--request-log" in sys.argv:
+            with open(flag_value("--request-log"), "a") as log:
+                print(method, file=log)
         if "id" not in req:
             self.send_response(202)
             self.end_headers()
@@ -349,10 +415,26 @@ class Handler(BaseHTTPRequestHandler):
             reply["error"] = {"code": -32601, "message": "use initialize"}
         else:
             reply["result"] = dispatch(method, params)
+        drop = DropAfterDispatch.take() if method == "tools/call" else None
+        if drop:
+            if "--expire-session-after-drop" in sys.argv:
+                Session.forget()
+            if drop in {"sse", "sse-id"}:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if drop == "sse-id":
+                    # An event id with no result: the client resumes this request with a
+                    # Last-Event-ID GET, which a forgotten session answers with 404.
+                    self.wfile.write(b"id: dropped-1\nretry: 0\n\n")
+                self.wfile.flush()
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+            return
         encoded = json.dumps(reply).encode()
         self.send_response(200)
         if method == "initialize":
-            self.send_header("Mcp-Session-Id", "fixture")
+            self.send_header("Mcp-Session-Id", Session.issue())
         if method == "initialize" or "--http-json" in sys.argv:
             self.send_header("Content-Type", "application/json")
         else:
@@ -489,6 +571,9 @@ class LoopbackHTTPServer(ThreadingHTTPServer):
     can stall for many seconds on hosted macOS runners. The fixture only ever
     binds 127.0.0.1, so it skips the lookup."""
 
+    # A restart on the same --port binds while the old socket is in TIME_WAIT.
+    allow_reuse_address = True
+
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
@@ -498,7 +583,9 @@ class LoopbackHTTPServer(ThreadingHTTPServer):
 
 if __name__ == "__main__":
     if "--http" in sys.argv:
-        with LoopbackHTTPServer(("127.0.0.1", 0), Handler) as server:
+        with LoopbackHTTPServer(
+            ("127.0.0.1", int(flag_value("--port")) if "--port" in sys.argv else 0), Handler
+        ) as server:
             print(server.server_port, flush=True)
             server.serve_forever()
     else:

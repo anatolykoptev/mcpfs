@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use oxmcp_vfs::{FsError, Vfs};
+use oxmcp_vfs::{FsError, Vfs, View};
 
 use crate::protocol::*;
 
@@ -40,8 +40,8 @@ pub fn errno(error: FsError) -> i32 {
     }
 }
 
-pub fn listxattr(vfs: &Vfs, ino: u64) -> Result<Vec<u8>, i32> {
-    let names = vfs.listxattr(ino).map_err(errno)?;
+pub fn listxattr(vfs: &Vfs, view: &View, ino: u64) -> Result<Vec<u8>, i32> {
+    let names = vfs.listxattr(view, ino).map_err(errno)?;
     Ok(names
         .into_iter()
         .flat_map(|name| name.bytes().chain([0]))
@@ -90,9 +90,11 @@ impl Ioctls {
     }
 
     /// Prepare RUN synchronously so a later APPEND cannot race argument decoding.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &self,
         vfs: &Vfs,
+        view: &View,
         ino: u64,
         fh: u64,
         cmd: u32,
@@ -101,7 +103,7 @@ impl Ioctls {
     ) -> Result<Prepared, i32> {
         let state = {
             let mut calls = self.calls.lock().unwrap();
-            vfs.validate_tool(ino, fh).map_err(errno)?;
+            vfs.validate_tool(view, ino, fh).map_err(errno)?;
             calls
                 .entry(fh)
                 .or_insert_with(|| Arc::new(Mutex::new(Call::Input(BufferedInput::default()))))
@@ -133,7 +135,7 @@ impl Ioctls {
 }
 
 impl Run {
-    pub async fn execute(self, vfs: &Vfs) -> Result<i32, i32> {
+    pub async fn execute(self, vfs: &Vfs, view: &View) -> Result<i32, i32> {
         let Self {
             ino,
             fh,
@@ -156,7 +158,7 @@ impl Run {
                 return Err(libc::EIO);
             }
         };
-        let result = vfs.invoke(ino, fh, arguments).await.map_err(errno)?;
+        let result = vfs.invoke(view, ino, fh, arguments).await.map_err(errno)?;
         state
             .lock()
             .unwrap()
