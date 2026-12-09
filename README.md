@@ -56,9 +56,23 @@ This example uses the public documentation server. [OpenAI Docs MCP](https://dev
 
 For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it. Stdio launches the supplied argv directly.
 
+### Read the token from a file
+
+`--bearer-token-file PATH` reads the HTTP bearer token from a file instead of the environment, where every child process inherits it and `/proc/PID/environ` exposes it. It works for the single-server syntax and for a named server, and not for `stdio://`.
+
+```bash
+(umask 077; printf '%s\n' "$TOKEN" > /run/user/1000/docs.token)
+target/release/mcpfs-fusefs mount https://host.example/mcp /tmp/mcp \
+  --bearer-token-file /run/user/1000/docs.token
+```
+
+mcpfs reads the file on every HTTP request, so replacing its contents rotates the token without a remount. Write the new token to a temporary file in the same directory and `mv` it into place, so a request never sees a partial write. The file must be a regular file owned by the user running the mount, with no group or world permission bits (mode `0600` or `0400`), and at most 16 KiB. One trailing newline is removed. An empty file, or one holding more than a single line of printable ASCII, is refused. A FIFO, directory or other non-regular file is refused without being read. Errors name the path and the reason, never the contents.
+
+mcpfs checks the file once before it connects, so a bad file fails the mount with the server's name. `--bearer-token-file` and `--bearer-token-env` cannot be used for the same server. With the single-server syntax, `--bearer-token-file` takes precedence over `MCPFS_BEARER_TOKEN`.
+
 ### Recommendation
 
-Use an `https://` endpoint whenever you supply a bearer token, whether through `MCPFS_BEARER_TOKEN` or a named server's `--bearer-token-env` option. With `http://`, mcpfs sends the token in the clear.
+Use an `https://` endpoint whenever you supply a bearer token, whether through `MCPFS_BEARER_TOKEN`, `--bearer-token-file`, or a named server's `--bearer-token-env` option. With `http://`, mcpfs sends the token in the clear.
 
 ### Mount multiple servers
 
@@ -69,7 +83,7 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
   --server local stdio:// --command /path/to/mcp-server
 ```
 
-Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
+Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bearer-token-file PATH` or `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-file` or `--bearer-token-env` option.
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
 

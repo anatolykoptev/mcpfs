@@ -6,6 +6,7 @@ mod mcp;
 mod search;
 mod session;
 mod stdio;
+mod token;
 mod tool;
 mod tree;
 

@@ -296,6 +296,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        required = (
+            sys.argv[sys.argv.index("--require-token") + 1] if "--require-token" in sys.argv else None
+        )
+        if required is not None and self.headers.get("Authorization") != f"Bearer {required}":
+            self.send_error(401)
+            return
         method = req["method"]
         if (
             method not in {"server/discover", "initialize"}

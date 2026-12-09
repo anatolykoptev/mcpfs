@@ -16,8 +16,10 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpPostResponse,
 };
 use sse_stream::SseStream;
+use zeroize::Zeroizing;
 
 use crate::catalog_result::{CatalogRequests, RawMessage};
+use crate::token::TokenFile;
 
 // Match the SDK's stdio frame and SSE event limits.
 const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -31,10 +33,13 @@ type PostResponse = StreamableHttpPostResponse;
 pub(crate) struct BoundedHttpClient {
     client: reqwest::Client,
     catalog: Arc<CatalogRequests>,
+    /// When set, every request reads its bearer token from this file and the SDK's own
+    /// (static) token is ignored: a rotated token needs no remount.
+    token_file: Option<Arc<TokenFile>>,
 }
 
 impl BoundedHttpClient {
-    pub(crate) fn new() -> Result<Self, reqwest::Error> {
+    pub(crate) fn new(token_file: Option<Arc<TokenFile>>) -> Result<Self, reqwest::Error> {
         Ok(Self {
             client: reqwest::Client::builder()
                 // Match the SDK's defaults. Redirects can disclose caller-supplied headers.
@@ -42,7 +47,20 @@ impl BoundedHttpClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             catalog: Arc::default(),
+            token_file,
         })
+    }
+
+    /// The token for one request: the file's current contents, else the SDK-supplied one.
+    /// The error names the file and the reason, never the token.
+    fn bearer(&self, supplied: Option<String>) -> Result<Option<Zeroizing<String>>, HttpError> {
+        match &self.token_file {
+            Some(file) => file
+                .read()
+                .map(Some)
+                .map_err(|error| HttpError::UnexpectedServerResponse(format!("{error:#}").into())),
+            None => Ok(supplied.map(Zeroizing::new)),
+        }
     }
 
     fn decode(&self, body: &[u8]) -> serde_json::Result<ServerJsonRpcMessage> {
@@ -104,6 +122,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         headers: HashMap<HeaderName, HeaderValue>,
         max_event_size: usize,
     ) -> Result<BoxedSseResponse, HttpError> {
+        let auth_token = self.bearer(auth_token)?.map(|token| (*token).clone());
         let stream = self
             .client
             .get_stream_with_max_sse_event_size(
@@ -125,6 +144,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         auth_token: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), HttpError> {
+        let auth_token = self.bearer(auth_token)?.map(|token| (*token).clone());
         self.client
             .delete_session(uri, session_id, auth_token, headers)
             .await
@@ -157,8 +177,8 @@ impl StreamableHttpClient for BoundedHttpClient {
             .client
             .post(uri.as_ref())
             .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
-        if let Some(token) = auth_token {
-            request = request.bearer_auth(token);
+        if let Some(token) = self.bearer(auth_token)? {
+            request = request.bearer_auth(&*token);
         }
         for (name, value) in headers {
             if matches!(name.as_str(), "accept" | "mcp-session-id" | "last-event-id") {
@@ -399,7 +419,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_advertised_and_streamed_oversize_before_eof() {
-        let client = BoundedHttpClient::new().unwrap();
+        let client = BoundedHttpClient::new(None).unwrap();
         for status in [StatusCode::OK, StatusCode::BAD_REQUEST] {
             for chunked in [false, true] {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -469,5 +489,130 @@ mod tests {
         bytes.observe(b"data: 1\r", 8).unwrap();
         bytes.observe(b"\n\r\ndata: 2\n", 8).unwrap();
         assert!(bytes.observe(b"x", 8).is_err());
+    }
+
+    #[tokio::test]
+    async fn bearer_token_file_is_read_per_request_so_rotation_needs_no_remount() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        let write = |body: &str| {
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write("first-token\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Arc<str> = format!("http://{}", listener.local_addr().unwrap()).into();
+        // Answer each request with 202 and report the Authorization header it carried.
+        let serve = async {
+            let mut seen = Vec::new();
+            for _ in 0..4 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut auth = None;
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if lower.starts_with("authorization:") {
+                        auth = Some(line.split_once(':').unwrap().1.trim().to_owned());
+                    }
+                }
+                let mut body = vec![0; length];
+                tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body)
+                    .await
+                    .unwrap();
+                socket
+                    .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                seen.push(auth);
+            }
+            seen
+        };
+        let client = BoundedHttpClient::new(Some(Arc::new(TokenFile::new(&path)))).unwrap();
+        let send = async {
+            let ping = || {
+                ClientJsonRpcMessage::request(
+                    ClientRequest::PingRequest(PingRequest::default()),
+                    RequestId::Number(1),
+                )
+            };
+            // The SDK-supplied token is ignored in favour of the file.
+            client
+                .post_message(
+                    url.clone(),
+                    ping(),
+                    None,
+                    Some("sdk-token".into()),
+                    HashMap::new(),
+                )
+                .await
+                .unwrap();
+            write("rotated-token");
+            client
+                .post_message(url.clone(), ping(), None, None, HashMap::new())
+                .await
+                .unwrap();
+            write("deleted-token");
+            client
+                .delete_session(url.clone(), "session".into(), None, HashMap::new())
+                .await
+                .unwrap();
+            write("streamed-token");
+            // The 202 is not an event stream, so only the request's header matters here.
+            let _ = client
+                .get_stream(
+                    url.clone(),
+                    Some("session".into()),
+                    None,
+                    None,
+                    HashMap::new(),
+                )
+                .await;
+        };
+        let (seen, ()) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, send) })
+                .await
+                .unwrap();
+        assert_eq!(
+            seen,
+            [
+                Some("Bearer first-token".to_owned()),
+                Some("Bearer rotated-token".to_owned()),
+                Some("Bearer deleted-token".to_owned()),
+                Some("Bearer streamed-token".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_token_file_fails_the_request_without_leaking() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "hunter2hunter2").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Nothing listens on this port: only the token check can produce the error below.
+        let url: Arc<str> = "http://127.0.0.1:1".into();
+        let client = BoundedHttpClient::new(Some(Arc::new(TokenFile::new(&path)))).unwrap();
+        let message = ClientJsonRpcMessage::request(
+            ClientRequest::PingRequest(PingRequest::default()),
+            RequestId::Number(1),
+        );
+        let error = client
+            .post_message(url, message, None, None, HashMap::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("group- or world-accessible"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
     }
 }
