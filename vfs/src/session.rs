@@ -298,20 +298,32 @@ impl Server {
     }
 
     fn bearer_token(&self) -> Result<Option<String>> {
+        self.bearer_token_with(env_value)
+    }
+
+    fn bearer_token_with(
+        &self,
+        env_value: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<String>> {
         if self.token_command.is_some() || self.has_token_file() {
             // The command and the file are read per request; no copy is held here.
             Ok(None)
         } else if let Some(env) = &self.token_env {
             let token =
-                std::env::var(env).with_context(|| format!("reading bearer token from {env}"))?;
+                env_value(env).with_context(|| format!("reading bearer token from {env}"))?;
             ensure!(
                 !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
                 "invalid bearer token in {env}"
             );
             Ok(Some(token))
         } else if self.name.is_none() && self.uri != "stdio://" {
-            // Taken at process start when the binary called take_token_env; read live otherwise.
-            Ok(PROCESS_TOKEN.get_or_init(read_default_token).clone())
+            let (token, legacy) = default_env_token(env_value);
+            if legacy {
+                report(format_args!(
+                    "{LEGACY_TOKEN_ENV} is deprecated, use {TOKEN_ENV}"
+                ));
+            }
+            Ok(token)
         } else {
             Ok(None)
         }
@@ -335,27 +347,46 @@ impl Server {
     }
 }
 
-static PROCESS_TOKEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+/// The default-token variables as they were at process start, each kept with its own name.
+/// Set once by [`take_token_env`]; the one source for default and explicit
+/// `--bearer-token-env` resolution of those names.
+static SNAPSHOT: std::sync::OnceLock<Vec<(&'static str, zeroize::Zeroizing<String>)>> =
+    std::sync::OnceLock::new();
 
-fn read_default_token() -> Option<String> {
-    let (token, legacy) = default_env_token(|name| std::env::var(name).ok());
-    if legacy {
-        report(format_args!(
-            "{LEGACY_TOKEN_ENV} is deprecated, use {TOKEN_ENV}"
-        ));
+/// The value of an environment variable: for a default-token name, the start-up snapshot when
+/// [`take_token_env`] ran. Library callers that never called it read the live environment.
+fn env_value(name: &str) -> Option<String> {
+    match SNAPSHOT.get() {
+        Some(snapshot) if HIDDEN_TOKEN_ENVS.contains(&name) => snapshot
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.to_string()),
+        _ => std::env::var(name).ok(),
     }
-    token
 }
 
-/// Read the single-server default token once and remove every default-token variable from the
-/// process environment, so nothing spawned later (`mount_nfs`, `fusermount3`, a helper) can
-/// inherit it. Call it first thing in `main`, while the process is still single-threaded: it
-/// calls `remove_var`. The per-spawn scrubs stay as a second layer.
-pub fn take_token_env() {
-    PROCESS_TOKEN.get_or_init(read_default_token);
+/// Snapshot the default-token variables, then remove them from the process environment, so
+/// nothing spawned later (`mount_nfs`, `fusermount3`, a helper) can inherit them. Servers still
+/// read them: through the snapshot, as the default token or as a `--bearer-token-env` name.
+/// The per-spawn scrubs stay as a second layer.
+///
+/// # Safety
+///
+/// Calls `std::env::remove_var`. Call it before any other thread or async runtime starts, and
+/// only once, first thing in `main`.
+pub unsafe fn take_token_env() {
+    let taken = HIDDEN_TOKEN_ENVS
+        .into_iter()
+        .filter_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| (name, zeroize::Zeroizing::new(value)))
+        })
+        .collect();
+    let _ = SNAPSHOT.set(taken);
     for name in HIDDEN_TOKEN_ENVS {
         if std::env::var_os(name).is_some() {
-            // SAFETY: documented above; callers run this before any thread starts.
+            // SAFETY: the caller guarantees the process is single-threaded.
             unsafe { std::env::remove_var(name) };
         }
     }
@@ -1418,6 +1449,31 @@ mod tests {
         let legacy = [("MCPFS_BEARER_TOKEN", "old")];
         assert_eq!(default_env_token(env(&legacy)), (Some("old".into()), true));
         assert_eq!(default_env_token(env(&[])), (None, false));
+    }
+
+    #[test]
+    fn explicit_bearer_token_env_naming_a_default_variable_resolves_from_the_snapshot() {
+        // After take_token_env the live environment no longer holds these names.
+        let snapshot = |name: &str| {
+            (name == "OXMCP_BEARER_TOKEN" || name == "MCPFS_BEARER_TOKEN")
+                .then(|| format!("token-of-{name}"))
+        };
+        for name in ["OXMCP_BEARER_TOKEN", "MCPFS_BEARER_TOKEN"] {
+            let args = [
+                "/mnt",
+                "--server",
+                "a",
+                "https://example.invalid",
+                "--bearer-token-env",
+                name,
+            ]
+            .map(OsString::from);
+            let (_, servers, _) = parse_mount(&args).unwrap();
+            assert_eq!(
+                servers[0].bearer_token_with(snapshot).unwrap(),
+                Some(format!("token-of-{name}"))
+            );
+        }
     }
 
     fn mount_args(extra: &[&str]) -> Vec<OsString> {

@@ -232,8 +232,21 @@ mod tests {
 
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
-    // Single-threaded here: nothing spawned later may inherit the token.
-    oxmcp_vfs::take_token_env();
+    // SAFETY: first statement of main: no thread or runtime exists yet.
+    unsafe {
+        oxmcp_vfs::take_token_env();
+    }
+    // Debug builds only: lets the startup test prove which variables a child would inherit.
+    #[cfg(debug_assertions)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "__print-env-names")
+    {
+        for (name, _) in std::env::vars_os() {
+            println!("{}", name.to_string_lossy());
+        }
+        return ExitCode::SUCCESS;
+    }
     match run(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         Ok(code) => code,
         Err(error) => {

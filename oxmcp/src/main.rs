@@ -31,7 +31,21 @@ fn main() -> ExitCode {
     }
     // Before any thread or child process exists: nothing spawned later may inherit the token.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    oxmcp_vfs::take_token_env();
+    // SAFETY: first statement of main after a pure argv check: no thread or runtime exists yet.
+    unsafe {
+        oxmcp_vfs::take_token_env();
+    }
+    // Debug builds only: lets the startup test prove which variables a child would inherit.
+    #[cfg(debug_assertions)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "__print-env-names")
+    {
+        for (name, _) in std::env::vars_os() {
+            println!("{}", name.to_string_lossy());
+        }
+        return ExitCode::SUCCESS;
+    }
     mount()
 }
 
