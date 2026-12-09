@@ -16,4 +16,9 @@ third_party/nfs3_server/LICENSE and MODIFICATIONS.md.
 
 The Windows executable statically links the winfsp and winfsp-sys crates
 (GPL-3.0) and is distributed under GPL-3.0; see LICENSE-GPL-3.0.txt.
+
+The contributing rules (CONTRIBUTING.md, AGENTS.md, SECURITY.md and the
+templates under .github/) are adapted from oMLX (https://github.com/jundot/omlx),
+Apache License 2.0: Copyright 2025 oMLX contributors.
+
 OxMCP is not affiliated with or endorsed by OpenAI.
