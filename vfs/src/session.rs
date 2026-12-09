@@ -20,6 +20,7 @@ pub struct Server {
     token_env: Option<String>,
     token_file: Option<TokenFile>,
     tool_timeout: Duration,
+    exclude_tools: Vec<String>,
     command: Vec<OsString>,
 }
 
@@ -39,6 +40,7 @@ impl Server {
             token_env: None,
             token_file: None,
             tool_timeout,
+            exclude_tools: Vec::new(),
             command: Vec::new(),
         };
         while !options.is_empty() {
@@ -82,6 +84,12 @@ impl Server {
                     );
                     ensure!(!value.is_empty(), "--bearer-token-file requires a path");
                     server.token_file = Some(TokenFile::new(value));
+                    options = tail;
+                }
+                [flag, value, tail @ ..] if flag == "--exclude-tool" => {
+                    let tool = value.to_str().context("tool name must be UTF-8")?;
+                    ensure!(!tool.is_empty(), "--exclude-tool requires a tool name");
+                    server.exclude_tools.push(tool.into());
                     options = tail;
                 }
                 [flag, value, tail @ ..] if flag == "--tool-timeout" => {
@@ -242,7 +250,13 @@ async fn start_server(
     let discover = async {
         tokio::time::timeout(
             mcp::TIMEOUT,
-            mcp::catalog(service.peer(), &server.resources, helper, paths),
+            mcp::catalog(
+                service.peer(),
+                &server.resources,
+                helper,
+                paths,
+                &server.exclude_tools,
+            ),
         )
         .await?
     };
@@ -637,5 +651,36 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn exclude_tool_is_repeatable_and_scoped_to_its_server() {
+        let args = [
+            "/mount",
+            "--server",
+            "a",
+            "https://x/a",
+            "--exclude-tool",
+            "one",
+            "--exclude-tool",
+            "two",
+            "--server",
+            "b",
+            "https://x/b",
+        ]
+        .map(OsString::from);
+        let (_, servers) = parse_mount(&args).unwrap();
+        assert_eq!(servers[0].exclude_tools, ["one", "two"]);
+        assert!(servers[1].exclude_tools.is_empty());
+        let empty = [
+            "/mount",
+            "--server",
+            "a",
+            "https://x/a",
+            "--exclude-tool",
+            "",
+        ]
+        .map(OsString::from);
+        assert!(parse_mount(&empty).is_err());
     }
 }

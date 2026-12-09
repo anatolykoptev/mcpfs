@@ -675,6 +675,7 @@ pub(crate) async fn catalog(
     extra: &[String],
     helper: &Path,
     mut paths: Paths,
+    exclude: &[String],
 ) -> Result<Tree> {
     let caps = &client
         .peer_info()
@@ -704,10 +705,24 @@ pub(crate) async fn catalog(
     let directory_read =
         skill_settings.and_then(|settings| settings["directoryRead"].as_bool()) == Some(true);
     add_skills(client, &mut paths, &skills, directory_read).await?;
+    let mut excluded = HashSet::new();
     for desc in tools {
         let name = desc["name"].as_str().context("missing tool name")?;
+        // A tool that is not projected has no inode, so nothing can open or invoke it:
+        // invocation resolves the inode's tool, never a caller-supplied name.
+        if let Some(rule) = exclude.iter().find(|rule| rule.as_str() == name) {
+            excluded.insert(rule.as_str());
+            continue;
+        }
         let entry = paths.tool_entry(name, &desc, helper)?;
         paths.insert(vec!["tools".into(), component(name)], entry)?;
+    }
+    for rule in exclude
+        .iter()
+        .filter(|rule| !excluded.contains(rule.as_str()))
+    {
+        // A typo would otherwise leave the tool exposed without any sign.
+        eprintln!("mcpfs: --exclude-tool {rule}: the server lists no such tool");
     }
     Tree::build(paths)
 }
@@ -903,9 +918,15 @@ mod tests {
         rt.block_on(async {
             let (_server, _lines, uri) = http_fixture(&[]).await;
             let service = connect(&uri, &[], None, None, &[]).await.unwrap();
-            let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
-                .await
-                .unwrap();
+            let tree = catalog(
+                service.peer(),
+                &[],
+                Path::new("mcpfs"),
+                Paths::default(),
+                &[],
+            )
+            .await
+            .unwrap();
             assert!(tree.node(ROOT).unwrap().child("tools").is_some());
             let result = call(service.peer(), "do_stuff", Map::new(), DEFAULT_TOOL_TIMEOUT)
                 .await
@@ -940,7 +961,7 @@ mod tests {
 
     async fn check_extension_discovery(service: Session) {
         let client = service.peer();
-        let tree = catalog(client, &[], Path::new("mcpfs"), Paths::default())
+        let tree = catalog(client, &[], Path::new("mcpfs"), Paths::default(), &[])
             .await
             .unwrap();
         let skill_file = |parts: &[&str]| {
@@ -1065,9 +1086,15 @@ mod tests {
                 let service = connect("stdio://", &server_command(mode), None, None, &[])
                     .await
                     .unwrap();
-                let tree = catalog(service.peer(), &extra, Path::new("mcpfs"), Paths::default())
-                    .await
-                    .unwrap();
+                let tree = catalog(
+                    service.peer(),
+                    &extra,
+                    Path::new("mcpfs"),
+                    Paths::default(),
+                    &[],
+                )
+                .await
+                .unwrap();
                 let root = tree.node(ROOT).unwrap();
                 assert_eq!(
                     root.children
@@ -1208,9 +1235,15 @@ mod tests {
             for mode in ["--modern", "--legacy", "--corrupt"] {
                 let cmd = server_command(mode);
                 let service = connect("stdio://", &cmd, None, None, &[]).await.unwrap();
-                let tree = catalog(service.peer(), &[], Path::new("mcpfs"), Paths::default())
-                    .await
-                    .unwrap();
+                let tree = catalog(
+                    service.peer(),
+                    &[],
+                    Path::new("mcpfs"),
+                    Paths::default(),
+                    &[],
+                )
+                .await
+                .unwrap();
                 let mut node = tree.node(ROOT).unwrap();
                 for part in ["skills", "org", "demo", "SKILL.md"] {
                     node = tree.node(node.child(part).unwrap()).unwrap();
@@ -1258,5 +1291,33 @@ mod tests {
             assert!(started.elapsed() < DEFAULT_TOOL_TIMEOUT, "the 5 s default was used");
             service.cancel().await.unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn excluded_tools_are_not_projected() {
+        let service = connect("stdio://", &server_command("--modern"), None, None, &[])
+            .await
+            .unwrap();
+        let exclude = ["rpc_error".to_owned(), "no_such_tool".to_owned()];
+        let tree = catalog(
+            service.peer(),
+            &[],
+            Path::new("mcpfs"),
+            Paths::default(),
+            &exclude,
+        )
+        .await
+        .unwrap();
+        let tools = tree
+            .node(tree.node(ROOT).unwrap().child("tools").unwrap())
+            .unwrap();
+        assert!(
+            tools.child("rpc_error").is_none(),
+            "excluded tool is projected"
+        );
+        for kept in ["do_stuff", "lookup", "fail", "result_format"] {
+            assert!(tools.child(kept).is_some(), "{kept} was dropped");
+        }
+        service.cancel().await.unwrap();
     }
 }
