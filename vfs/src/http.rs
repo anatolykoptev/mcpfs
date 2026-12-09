@@ -46,23 +46,36 @@ fn redact<'a>(text: &'a str, secret: &Secret) -> Cow<'a, str> {
     }
 }
 
-/// Redact a JSON-RPC error that echoes the token, in its message or its data.
-fn scrub_error(message: ServerJsonRpcMessage, secret: &Secret) -> ServerJsonRpcMessage {
-    let (Some(secret), ServerJsonRpcMessage::Error(_)) = (secret, &message) else {
-        return message;
-    };
-    let (Ok(text), Ok(escaped)) = (
-        serde_json::to_string(&message),
-        serde_json::to_string(secret.as_str()),
-    ) else {
-        return message;
-    };
-    // The token as it appears inside a JSON string, without the surrounding quotes.
-    let escaped = &escaped[1..escaped.len() - 1];
-    if escaped.is_empty() || !text.contains(escaped) {
-        return message;
+/// Redact the token from the text of a JSON-RPC error: its `message` and the strings inside
+/// `data`. The envelope (`id`, `code`) and every non-error message pass through untouched.
+fn scrub_error(mut message: ServerJsonRpcMessage, secret: &Secret) -> ServerJsonRpcMessage {
+    fn scrub_value(value: &mut serde_json::Value, secret: &Secret) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let Cow::Owned(clean) = redact(text, secret) {
+                    *text = clean;
+                }
+            }
+            serde_json::Value::Array(items) => {
+                items.iter_mut().for_each(|item| scrub_value(item, secret));
+            }
+            serde_json::Value::Object(fields) => {
+                fields
+                    .values_mut()
+                    .for_each(|field| scrub_value(field, secret));
+            }
+            _ => {}
+        }
     }
-    serde_json::from_str(&text.replace(escaped, REDACTED)).unwrap_or(message)
+    if let ServerJsonRpcMessage::Error(error) = &mut message {
+        if let Cow::Owned(clean) = redact(&error.error.message, secret) {
+            error.error.message = clean.into();
+        }
+        if let Some(data) = &mut error.error.data {
+            scrub_value(data, secret);
+        }
+    }
+    message
 }
 
 /// The SDK's reqwest backend buffers entire non-SSE POST responses before decoding.
@@ -130,17 +143,12 @@ impl BoundedHttpClient {
         }
     }
 
-    fn prepare_sse(&self, stream: BoxedSseResponse, secret: Secret) -> BoxedSseResponse {
+    fn prepare_sse(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
         const MIN_RETRY_MS: u64 = ExponentialBackoff::DEFAULT_DURATION.as_millis() as u64;
         let catalog = self.catalog.clone();
         stream
             .map(move |event| {
                 event.map(|mut event| {
-                    if let Some(data) = &mut event.data
-                        && let Cow::Owned(clean) = redact(data, &secret)
-                    {
-                        *data = clean;
-                    }
                     // The SDK keeps the last server retry interval across reconnects.
                     event.retry = event.retry.map(|retry| retry.max(MIN_RETRY_MS));
                     if matches!(event.event.as_deref(), None | Some("") | Some("message"))
@@ -191,7 +199,6 @@ impl StreamableHttpClient for BoundedHttpClient {
     ) -> Result<BoxedSseResponse, HttpError> {
         let max_event_size = max_event_size.min(MAX_BODY);
         if self.token_source.is_none() {
-            let secret = auth_token.clone().map(Zeroizing::new);
             let stream = self
                 .client
                 .get_stream_with_max_sse_event_size(
@@ -203,7 +210,7 @@ impl StreamableHttpClient for BoundedHttpClient {
                     max_event_size,
                 )
                 .await?;
-            return Ok(self.prepare_sse(stream, secret));
+            return Ok(self.prepare_sse(stream));
         }
         let mut request = self
             .client
@@ -241,10 +248,12 @@ impl StreamableHttpClient for BoundedHttpClient {
         if !content_type.as_deref().is_some_and(|ty| {
             has_media_type(ty, EVENT_STREAM_MIME_TYPE) || has_media_type(ty, JSON_MIME_TYPE)
         }) {
-            return Err(HttpError::UnexpectedContentType(content_type));
+            return Err(HttpError::UnexpectedContentType(
+                content_type.map(|value| redact(&value, &secret).into_owned()),
+            ));
         }
         let stream = bounded_sse(response, max_event_size);
-        Ok(self.prepare_sse(stream, secret))
+        Ok(self.prepare_sse(stream))
     }
 
     async fn delete_session(
@@ -385,7 +394,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             let parsed = self
                 .decode(&body)
                 .map(|message| scrub_error(message, &secret));
-            let diagnostic = || preview(&body[..body.len().min(error_limit)], &secret);
+            let diagnostic = || preview(&body, &secret);
             if let Some(id) = discovery_id {
                 let error = match parsed {
                     Ok(ServerJsonRpcMessage::Error(error)) => error.error,
@@ -432,14 +441,16 @@ impl StreamableHttpClient for BoundedHttpClient {
             .is_some_and(|ty| has_media_type(ty, EVENT_STREAM_MIME_TYPE))
         {
             return Ok(PostResponse::Sse(
-                self.prepare_sse(
-                    bounded_sse(response, limits.max_sse_event_size.min(MAX_BODY)),
-                    secret,
-                ),
+                self.prepare_sse(bounded_sse(
+                    response,
+                    limits.max_sse_event_size.min(MAX_BODY),
+                )),
                 response_session,
             ));
         }
-        Err(HttpError::UnexpectedContentType(content_type))
+        Err(HttpError::UnexpectedContentType(
+            content_type.map(|value| redact(&value, &secret).into_owned()),
+        ))
     }
 }
 
@@ -1225,7 +1236,7 @@ mod tests {
         let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
         // Each reply echoes the Authorization header it received.
         let serve = async {
-            for index in 0..3 {
+            for index in 0..4 {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
                 let (mut auth, mut length) = (String::new(), 0);
@@ -1258,6 +1269,9 @@ mod tests {
                     1 => format!(
                         "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"{auth}\"\r\nContent-Length: 0\r\n\r\n"
                     ),
+                    3 => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; x={auth}\r\nContent-Length: 0\r\n\r\n"
+                    ),
                     _ => {
                         let body = format!(
                             r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":-32000,"message":"bad {auth}","data":{{"seen":"{auth}"}}}}}}"#
@@ -1279,7 +1293,7 @@ mod tests {
                 )
             };
             let mut outcomes = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let outcome = client
                     .post_message(url.clone(), ping(), None, None, HashMap::new())
                     .await;
@@ -1299,5 +1313,65 @@ mod tests {
             assert!(!outcome.contains("reflect-secret-1234"), "{outcome}");
             assert!(outcome.contains("[redacted]"), "{outcome}");
         }
+    }
+
+    #[test]
+    fn preview_redacts_before_cutting() {
+        let secret: Secret = Some(Zeroizing::new("cut-secret-9876".to_owned()));
+        // The token starts 4 bytes before the 256-byte cut: cutting first would show its prefix.
+        let body = format!("{}{}tail", "x".repeat(252), "cut-secret-9876");
+        let shown = preview(body.as_bytes(), &secret);
+        assert!(!shown.contains("cut-"), "{shown}");
+        assert!(shown.ends_with("[red"), "{shown}");
+    }
+
+    #[test]
+    fn scrub_error_redacts_text_and_keeps_the_envelope() {
+        // A numeric token that also equals the id and the code.
+        let secret: Secret = Some(Zeroizing::new("4242".to_owned()));
+        let message: ServerJsonRpcMessage = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":4242,"error":{"code":4242,"message":"bad 4242","data":{"seen":["x 4242"],"count":4242}}}"#,
+        )
+        .unwrap();
+        let ServerJsonRpcMessage::Error(error) = scrub_error(message, &secret) else {
+            panic!("an error stays an error");
+        };
+        assert_eq!(error.id, Some(RequestId::Number(4242)));
+        assert_eq!(error.error.code.0, 4242);
+        assert_eq!(error.error.message, "bad [redacted]");
+        assert_eq!(
+            error.error.data,
+            Some(json!({"seen": ["x [redacted]"], "count": 4242}))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_successful_sse_result_containing_the_token_arrives_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = token_file_client(dir.path(), "4242\n");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Arc<str> = format!("http://{}/mcp", listener.local_addr().unwrap()).into();
+        let event = r#"{"jsonrpc":"2.0","id":4242,"result":{"content":[{"type":"text","text":"order 4242 shipped"}]}}"#;
+        let reply = sse_response(&format!("data: {event}\n\n"));
+        let serve = serve_response(&listener, &reply);
+        let send = async {
+            let ping = ClientJsonRpcMessage::request(
+                ClientRequest::PingRequest(PingRequest::default()),
+                RequestId::Number(4242),
+            );
+            let Ok(PostResponse::Sse(mut stream, _)) = client
+                .post_message(url.clone(), ping, None, None, HashMap::new())
+                .await
+            else {
+                panic!("expected an SSE response");
+            };
+            stream.next().await.unwrap().unwrap().data.unwrap()
+        };
+        let (_, data) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serve, send) })
+                .await
+                .unwrap();
+        assert_eq!(data, event);
     }
 }
