@@ -15,7 +15,8 @@ fn descriptor() -> Value {
             "properties":{
                 "size":{"type":"string", "enum":["small","large"], "default":"small"},
                 "count":{"type":"integer", "minimum":1, "description":"Number of items."},
-                "help":{"type":"object","properties":{"topic":{"type":"string"}}}
+                "help":{"type":"object","properties":{"topic":{"type":"string"}}},
+                "spill":{"type":"object"}
             }, "additionalProperties":false
         },
         "outputSchema":{
@@ -105,6 +106,7 @@ fn manual_formats_input_and_output_as_text() {
   --size (optional)  string
     default  \"small\"
     enum  \"small\", \"large\"
+  -- --spill (optional)  object
   The schema forbids additional properties.
 
 OUTPUT SCHEMA

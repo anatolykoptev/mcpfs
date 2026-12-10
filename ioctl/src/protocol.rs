@@ -7,7 +7,7 @@ use std::sync::Arc;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use oxmcp_vfs::{MAX_TOOL_INPUT, ToolStatus};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -269,6 +269,29 @@ pub fn write_result(
     }
 }
 
+/// A finished helper leaves its file behind, so a reused process id finds the
+/// name taken; the next free suffix is used instead of failing the call.
+fn create_spill_file(extension: &str) -> Result<(std::path::PathBuf, std::fs::File)> {
+    const ATTEMPTS: u32 = 64;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let pid = std::process::id();
+    for attempt in 0..ATTEMPTS {
+        let path = std::env::temp_dir().join(format!("oxmcp-result-{pid}-{attempt}.{extension}"));
+        match options.open(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            result => {
+                return result
+                    .map(|file| (path.clone(), file))
+                    .with_context(|| format!("creating {}", path.display()));
+            }
+        }
+    }
+    bail!("no free oxmcp-result-{pid}-N.{extension} name in the temporary directory")
+}
+
 fn print_or_spill(
     rendered: &[u8],
     extension: &str,
@@ -280,15 +303,7 @@ fn print_or_spill(
         out.flush()?;
         return Ok(true);
     }
-    let path =
-        std::env::temp_dir().join(format!("oxmcp-result-{}.{}", std::process::id(), extension));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options
-        .open(&path)
-        .with_context(|| format!("creating {}", path.display()))?;
+    let (path, mut file) = create_spill_file(extension)?;
     file.write_all(rendered)
         .with_context(|| format!("writing {}", path.display()))?;
     writeln!(
@@ -425,7 +440,7 @@ mod tests {
         );
         assert!(out.starts_with(b"result saved to "));
         let (path, size, head) = spill_parts(&out);
-        assert_eq!(path, temp.join(format!("oxmcp-result-{pid}.txt")));
+        assert_eq!(path, temp.join(format!("oxmcp-result-{pid}-0.txt")));
         assert_eq!(size, big.len());
         assert_eq!(head, &big.as_bytes()[..1024]);
         assert_eq!(std::fs::read(&path).unwrap(), big.as_bytes());
@@ -454,7 +469,7 @@ mod tests {
         );
         let expected: Vec<u8> = [text_bytes.as_slice(), b"\n"].concat();
         let (path, size, head) = spill_parts(&out);
-        assert_eq!(path, temp.join(format!("oxmcp-result-{pid}.json")));
+        assert_eq!(path, temp.join(format!("oxmcp-result-{pid}-0.json")));
         assert_eq!(size, expected.len());
         assert_eq!(head, &expected[..1024]);
         assert_eq!(std::fs::read(&path).unwrap(), expected);
@@ -474,7 +489,34 @@ mod tests {
             .unwrap()
         );
         assert_eq!(out, big.as_bytes());
-        assert!(!temp.join(format!("oxmcp-result-{pid}.txt")).exists());
+        assert!(!temp.join(format!("oxmcp-result-{pid}-0.txt")).exists());
+
+        // A name left by an earlier helper with the same process id is skipped.
+        let taken = temp.join(format!("oxmcp-result-{pid}-0.txt"));
+        std::fs::write(&taken, b"old").unwrap();
+        let mut out = Vec::new();
+        write_result(
+            &text_bytes,
+            false,
+            true,
+            RUN_TEXT,
+            &mut out,
+            std::io::sink(),
+        )
+        .unwrap();
+        let (path, _, _) = spill_parts(&out);
+        assert_eq!(path, temp.join(format!("oxmcp-result-{pid}-1.txt")));
+        assert_eq!(std::fs::read(&taken).unwrap(), b"old");
+        std::fs::remove_file(&taken).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        // A failure larger than the threshold never spills.
+        let (mut out, mut errors) = (Vec::new(), Vec::new());
+        let failure = serde_json::to_vec(&serde_json::json!({"error": {"message": big}})).unwrap();
+        assert!(!write_result(&failure, false, true, RUN_FAILED, &mut out, &mut errors).unwrap());
+        assert!(out.is_empty());
+        assert!(errors.len() > SPILL_BYTES);
+        assert!(!temp.join(format!("oxmcp-result-{pid}-0.txt")).exists());
 
         // Exactly 16384 rendered bytes print whole; one more byte spills.
         let whole = "x".repeat(16384);
