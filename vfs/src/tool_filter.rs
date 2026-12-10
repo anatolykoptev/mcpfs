@@ -9,7 +9,7 @@ pub(crate) struct ToolFilter {
 
 impl ToolFilter {
     pub(crate) fn includes(&self, name: &str, descriptor: &Value) -> bool {
-        (!self.read_only || descriptor["annotations"]["readOnlyHint"].as_bool() == Some(true))
+        (!self.read_only || is_read_only(descriptor))
             && (self.allow.is_empty() || self.allow.iter().any(|pattern| matches(pattern, name)))
             && !self.deny.iter().any(|pattern| matches(pattern, name))
     }
@@ -22,6 +22,10 @@ impl ToolFilter {
             .filter(|pattern| !names.iter().any(|name| matches(pattern, name)))
             .collect()
     }
+}
+
+pub(crate) fn is_read_only(descriptor: &Value) -> bool {
+    descriptor["annotations"]["readOnlyHint"].as_bool() == Some(true)
 }
 
 fn matches(pattern: &str, name: &str) -> bool {

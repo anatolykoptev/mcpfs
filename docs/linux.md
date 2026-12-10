@@ -153,7 +153,7 @@ All servers in a mount share a 64 MiB catalog budget. Discovery estimates the si
 
 ### Tool arguments
 
-Each tool's embedded help is limited to 64 KiB. If detailed help exceeds the limit, `--help` shows a short usage message. Named options have a separate limit. If their table is too large, pass a JSON object as an argument or on stdin.
+Each tool's embedded help is limited to 64 KiB. If detailed help exceeds the limit, `--help` shows a short usage message. Named options have a separate limit. If their table is too large, pass a JSON object as an argument or on stdin. A tool whose annotations set `readOnlyHint` or `destructiveHint` is marked `[read-only]` or `[destructive]` after its name in its help.
 
 These three commands send the same input to the search tool.
 
