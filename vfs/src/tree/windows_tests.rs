@@ -159,7 +159,10 @@ fn named_windows_mount_indexes_merged_aliases_and_scoped_published_paths() {
         };
         let mut out = Vec::new();
         assert!(search_index(&index, &["--tools".into(), "CASES".into()], &mut out).unwrap());
-        assert_eq!(out, format!("{directory}/tools/lookup.exe\n").as_bytes());
+        assert_eq!(
+            out,
+            format!("{directory}/tools/lookup.exe\tFind cases\n").as_bytes()
+        );
         assert!(Arc::ptr_eq(
             &image,
             &executable(&tree, at(&tree, &path)).image
