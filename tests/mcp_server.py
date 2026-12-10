@@ -105,10 +105,15 @@ def dispatch(method, params):
     if method == "server/discover":
         if "--legacy" in sys.argv:
             raise KeyError(method)
-        return {**CACHE, "supportedVersions": ["2026-07-28"], "capabilities": CAPS}
+        versions = flag_value("--discover-supports").split(",") if "--discover-supports" in sys.argv else ["2026-07-28"]
+        return {**CACHE, "supportedVersions": versions, "capabilities": CAPS}
     if method == "initialize":
+        version = "2025-11-25"
+        if "--protocol-ceiling" in sys.argv:
+            # A server answers the offered version when it knows it, else its newest.
+            version = min(params["protocolVersion"], flag_value("--protocol-ceiling"))
         return {
-            "protocolVersion": "2025-11-25",
+            "protocolVersion": version,
             "capabilities": CAPS,
             "serverInfo": {"name": "fixture", "version": "1"},
         }
@@ -411,7 +416,7 @@ class Handler(BaseHTTPRequestHandler):
             threading.Event().wait(30)
             return
         reply = {"jsonrpc": "2.0", "id": req["id"]}
-        if method == "server/discover":
+        if method == "server/discover" and "--discover-supports" not in sys.argv:
             reply["error"] = {"code": -32601, "message": "use initialize"}
         else:
             reply["result"] = dispatch(method, params)
