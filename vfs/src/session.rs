@@ -608,7 +608,6 @@ pub(crate) struct ServerStatus {
 }
 
 struct Started {
-    name: Option<String>,
     tree: tree::Tree,
     service: Option<mcp::Session>,
     status: ServerStatus,
@@ -628,18 +627,17 @@ async fn start_server(
         match connect_server(&mut server, &token_envs, &mut cancelled, tools, paths).await {
             Ok((tree, service)) => (tree, Some(service), Ok(())),
             Err(error) => {
-                let error = format!("{error:#}");
+                let error = redact_endpoint(format!("{error:#}"), &server.uri);
                 report(format_args!("{error}"));
                 (tree::Tree::empty(bytes, naming)?, None, Err(error))
             }
         };
     Ok(Started {
         status: ServerStatus {
-            name: name.clone(),
+            name,
             since: SystemTime::now(),
             outcome,
         },
-        name,
         tree,
         service,
     })
@@ -793,7 +791,7 @@ pub(crate) async fn start_servers(
     let mut services = Vec::with_capacity(started.len());
     let mut statuses = Vec::with_capacity(started.len());
     for (_, server) in started {
-        catalogs.push((server.name, server.tree));
+        catalogs.push((server.status.name.clone(), server.tree));
         services.push(server.service);
         statuses.push(server.status);
     }
@@ -826,6 +824,24 @@ pub(crate) async fn start_servers(
     }
 }
 
+/// Drop userinfo, query and fragment from every copy of the server URL in an error text: the
+/// text is printed and served in the `status` file, and a URL can carry a credential.
+fn redact_endpoint(error: String, uri: &str) -> String {
+    let Ok(mut url) = url::Url::parse(uri) else {
+        return error;
+    };
+    let full = url.to_string();
+    // Setting userinfo fails only on a URL that cannot carry it, which has none to drop.
+    if url.set_username("").is_err() || url.set_password(None).is_err() {
+        return error;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    error
+        .replace(uri, url.as_str())
+        .replace(&full, url.as_str())
+}
+
 /// The `status` file: one tab-separated line per server, `name state since detail`.
 pub(crate) fn render_status(statuses: &[ServerStatus]) -> Vec<u8> {
     let mut out = String::new();
@@ -837,7 +853,11 @@ pub(crate) fn render_status(statuses: &[ServerStatus]) -> Vec<u8> {
         let detail = detail.replace(['\t', '\n'], " ");
         out.push_str(&format!(
             "{}\t{state}\t{}\t{detail}\n",
-            status.name.as_deref().unwrap_or("-"),
+            status
+                .name
+                .as_deref()
+                .unwrap_or("-")
+                .replace(['\t', '\n'], " "),
             rfc3339(status.since),
         ));
     }
@@ -875,6 +895,34 @@ fn rfc3339(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_endpoint_credential_never_reaches_a_startup_error() {
+        let uri = "https://user:hunter2@example.invalid/mcp?key=sekret#frag";
+        let error = format!("error sending request for url ({uri}): refused, retry {uri}");
+        let shown = redact_endpoint(error.clone(), uri);
+        assert_eq!(
+            shown,
+            "error sending request for url (https://example.invalid/mcp): refused, retry https://example.invalid/mcp"
+        );
+        assert_eq!(
+            redact_endpoint(error, "not a url"),
+            format!("error sending request for url ({uri}): refused, retry {uri}")
+        );
+    }
+
+    #[test]
+    fn a_status_row_keeps_one_line_and_four_columns() {
+        let status = ServerStatus {
+            name: Some("a\tb\nc".into()),
+            since: SystemTime::UNIX_EPOCH,
+            outcome: Err("x\ty\nz".into()),
+        };
+        assert_eq!(
+            String::from_utf8(render_status(&[status])).unwrap(),
+            "a b c\tfailed\t1970-01-01T00:00:00Z\tx y z\n"
+        );
+    }
 
     #[test]
     fn an_unsupported_scheme_is_rejected_at_parse() {
@@ -1880,6 +1928,9 @@ mod tests {
         // Without a token source the URL is the caller's business.
         let error = degraded_detail(&[], "http://user:pw@127.0.0.1:1/mcp").await;
         assert!(!error.contains("bearer token"), "{error}");
+        let error = degraded_detail(&[], "http://127.0.0.1:1/mcp?key=sekret").await;
+        assert!(error.contains("127.0.0.1"), "{error}");
+        assert!(!error.contains("sekret"), "{error}");
     }
 
     /// The handshake of a mount started with a token file reaches the server with the file's

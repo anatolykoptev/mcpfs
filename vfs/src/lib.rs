@@ -473,8 +473,10 @@ impl Vfs {
         ino: u64,
     ) -> Result<Option<Duration>, FsError> {
         let node = view.node(ino)?;
-        Ok(matches!(node.entry.kind, Kind::Resource(_) | Kind::Status)
-            .then(|| self.request_timeouts[node.server]))
+        Ok(
+            matches!(node.entry.kind, Kind::Resource(_))
+                .then(|| self.request_timeouts[node.server]),
+        )
     }
 
     pub fn lookup(&self, view: &View, parent: u64, name: &OsStr) -> Result<Attr, FsError> {

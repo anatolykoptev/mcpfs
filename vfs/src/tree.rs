@@ -987,7 +987,10 @@ impl Tree {
         let server_roots: Vec<_> = self.nodes[0]
             .children
             .iter()
-            .filter(|(name, _)| !NAMESPACES.contains(&name.as_str()))
+            .filter(|(name, ino)| {
+                !NAMESPACES.contains(&name.as_str())
+                    && self.nodes[(ino - ROOT) as usize].is_directory()
+            })
             .cloned()
             .collect();
         for (name, root) in server_roots {
