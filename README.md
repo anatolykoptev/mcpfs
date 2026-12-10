@@ -52,11 +52,11 @@ https://developers.openai.com/cookbook/articles/per_run_spending_controller_resp
 By default, when you make a request to the OpenAI API, we generate the model's entire output before sending it back in a single HTTP response. ...
 ```
 
-The mount is five files in `tools/`. Each one is a command with `--help` and flags for its arguments. Results go to stdout, as JSON or text, so `jq`, `grep`, `head` and shell loops work on them. On Linux, unmount with `fusermount3 -u ~/mcp` instead of the last line. Windows has its own [quick start](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md).
+The mount is five files in `tools/`. Each one is a command with `--help` and flags for its arguments. Results go to stdout, as JSON or text: `jq` reads the JSON ones, and `grep`, `head` and shell loops read any. On Linux, unmount with `fusermount3 -u ~/mcp` instead of the last line. Windows has its own [quick start](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md).
 
 ## Why files, not schemas
 
-A classic MCP client loads the full `tools/list`, every tool's JSON schema, into the model's context before the first call. OxMCP puts the tools in a folder. The agent lists it, reads one `--help` and runs one command. Results stay in the shell, so the agent can pipe them through `jq` or `head` and keep only the lines it needs.
+Many MCP clients load the full `tools/list`, every tool's JSON schema, into the model's context before the first call. OxMCP puts the tools in a folder. The agent lists it, reads one `--help` and runs one command. Results stay in the shell, so the agent can pipe them through `jq` or `head` and keep only the lines it needs.
 
 | Measured on one Mac, 2026-12-10: two servers, 49 tools | Tokens |
 | --- | --- |
@@ -67,13 +67,13 @@ That is about 60x fewer tokens than a client that loads every schema up front. A
 
 ## Features
 
-- **Tools are executables.** `--help` prints the description and schema. Pass arguments as flags, or as a JSON object on the command line or stdin; `--pretty` indents JSON output.
+- **Tools are executables.** `--help` prints the description and schema. Pass arguments as flags (or, for nested fields, as JSON), or as a JSON object on the command line or stdin; `--pretty` indents JSON output.
 - **Resources and skills are files.** `cat`, `grep` and your editor read them. `~/mcp/search 'streaming'` finds tools and resources by name or description.
 - **Many servers, one mount.** `--server NAME URI` gives each server its own directory. HTTP and `stdio://` servers mix freely.
 - **Three bearer-token sources.** A file that is re-read on every request, so a rotated token needs no remount; a program; or an environment variable.
 - **Narrow what an agent can call.** `--allow-tool`, `--deny-tool`, `--read-only-tools`, or a `--policy-command` that approves each call.
 - **No admin rights on macOS.** The mount uses the NFS client built into the system, with no kernel extension and no macFUSE.
-- **Works in sandboxes that deny network access.** On a mounted volume, `oxmcp-tool` reaches the mount through the file system, so a shell in a network-denied sandbox still runs the tools.
+- **Works in sandboxes that deny network access.** `oxmcp-tool` reaches the mount through the file system, so a sandboxed shell that can read the mounted volume and run `oxmcp-tool` calls the tools without network access of its own.
 - **Runs as a service.** A LaunchAgent on macOS, a systemd user service on Linux.
 - **Prebuilt for 4 targets.** macOS and Linux on aarch64 and x86_64, each archive with a SHA-256 file. Windows builds from source.
 
