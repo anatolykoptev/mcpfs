@@ -36,7 +36,8 @@ jobs:
     steps:
       - name: Derive the version from the tag
         run: |
-          case "$TAG" in v[0-9]*) ;; *) echo "tag $TAG is not vX.Y.Z" >&2; exit 1 ;; esac
+          printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            || { echo "tag $TAG is not vX.Y.Z" >&2; exit 1; }
           echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
 
       - name: Checkout the tagged commit
@@ -125,7 +126,8 @@ jobs:
     steps:
       - name: Derive the version from the tag
         run: |
-          case "$TAG" in v[0-9]*) ;; *) echo "tag $TAG is not vX.Y.Z" >&2; exit 1 ;; esac
+          printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            || { echo "tag $TAG is not vX.Y.Z" >&2; exit 1; }
           echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
 
       # Scoped to the tap repo and to contents:write, nothing else.
@@ -168,6 +170,14 @@ jobs:
           formula = pathlib.Path("tap/Formula/oxmcp.rb")
           lines = formula.read_text().splitlines(keepends=True)
           base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{version}"
+
+          urls = [l for l in lines if l.strip().startswith("url ")]
+          if len(urls) != len(targets):
+              sys.exit(f"formula holds {len(urls)} url lines, this job rewrites {len(targets)}")
+          current = re.search(r"/download/v(\d+)\.(\d+)\.(\d+)/", urls[0])
+          if current and tuple(map(int, current.groups())) > tuple(map(int, version.split("."))):
+              print(f"tap is already at a newer release than {version}; leaving it")
+              sys.exit(0)
 
           for target in targets:
               asset = f"oxmcp-{version}-{target}.tar.gz"
