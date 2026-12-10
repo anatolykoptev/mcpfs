@@ -1,6 +1,6 @@
 <!-- Modified in OxMCP. -->
 <h1 align="center">OxMCP</h1>
-<p align="center"><b>MCP servers as a folder</b><br>Every tool is a shell command and every resource is a file. An agent reads only what it opens.</p>
+<p align="center"><b>MCP servers as a folder</b><br>Every tool is a shell command and every resource is a file. The agent loads only what it reads.</p>
 
 <p align="center">
   <a href="https://github.com/anatolykoptev/oxmcp/releases"><img src="https://img.shields.io/github/v/release/anatolykoptev/oxmcp" alt="Release"></a>
@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="#try-it-in-20-seconds">Demo</a> ·
+  <a href="#try-it">Demo</a> ·
   <a href="#why-files-not-schemas">Why files</a> ·
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
@@ -20,14 +20,16 @@
 
 ---
 
-## Try it in 20 seconds
+## Try it
+
+The demo needs `jq`.
 
 ```sh
 brew install anatolykoptev/ox/oxmcp
 
 mkdir -p ~/mcp
 oxmcp mount https://developers.openai.com/mcp ~/mcp &
-until [ -e ~/mcp/search ]; do sleep 0.1; done
+until [ -e ~/mcp/search ]; do kill -0 $! || break; sleep 0.1; done
 
 ls ~/mcp/tools
 ~/mcp/tools/search_openai_docs --query 'Responses API streaming' --limit=3 | jq -r '.hits[].url'
@@ -50,28 +52,28 @@ https://developers.openai.com/cookbook/articles/per_run_spending_controller_resp
 By default, when you make a request to the OpenAI API, we generate the model's entire output before sending it back in a single HTTP response. ...
 ```
 
-The mount is five files in `tools/`. Each one is a command with `--help`, flags for its arguments and JSON on stdout, so `jq`, `grep`, `head` and shell loops work on MCP results. On Linux, unmount with `fusermount3 -u ~/mcp` instead of the last line. Windows has its own [quick start](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md).
+The mount is five files in `tools/`. Each one is a command with `--help` and flags for its arguments. Results go to stdout, as JSON or text, so `jq`, `grep`, `head` and shell loops work on them. On Linux, unmount with `fusermount3 -u ~/mcp` instead of the last line. Windows has its own [quick start](https://github.com/anatolykoptev/oxmcp/blob/main/docs/windows.md).
 
 ## Why files, not schemas
 
-A classic MCP client sends every tool's full JSON schema to the model before the first call. OxMCP puts the tools in a folder. The agent lists it, reads one `--help` and runs one command. Results stay in the shell, so the agent pipes them through `jq` and keeps only the lines it needs.
+A classic MCP client loads the full `tools/list`, every tool's JSON schema, into the model's context before the first call. OxMCP puts the tools in a folder. The agent lists it, reads one `--help` and runs one command. Results stay in the shell, so the agent can pipe them through `jq` or `head` and keep only the lines it needs.
 
 | Measured on one Mac, 2026-12-10: two servers, 49 tools | Tokens |
 | --- | --- |
-| Classic client: full `tools/list` | ~22.5k |
+| Client that loads the full `tools/list` | ~22.5k |
 | OxMCP: discover and call one tool | ~0.33k |
 
 That is about 60x fewer tokens than a client that loads every schema up front. An agent with only a shell (Devin, for one) calls the mounted tools with no MCP configuration at all.
 
 ## Features
 
-- **Tools are executables.** `--help` prints the description and schema. Arguments are flags, a JSON object or JSON on stdin; `--pretty` indents the output.
+- **Tools are executables.** `--help` prints the description and schema. Pass arguments as flags, or as a JSON object on the command line or stdin; `--pretty` indents JSON output.
 - **Resources and skills are files.** `cat`, `grep` and your editor read them. `~/mcp/search 'streaming'` finds tools and resources by name or description.
 - **Many servers, one mount.** `--server NAME URI` gives each server its own directory. HTTP and `stdio://` servers mix freely.
 - **Three bearer-token sources.** A file that is re-read on every request, so a rotated token needs no remount; a program; or an environment variable.
 - **Narrow what an agent can call.** `--allow-tool`, `--deny-tool`, `--read-only-tools`, or a `--policy-command` that approves each call.
 - **No admin rights on macOS.** The mount uses the NFS client built into the system, with no kernel extension and no macFUSE.
-- **Works in sandboxes that deny network access.** `oxmcp-tool` reaches the mount through the file system, so a sandboxed shell still runs the tools.
+- **Works in sandboxes that deny network access.** On a mounted volume, `oxmcp-tool` reaches the mount through the file system, so a shell in a network-denied sandbox still runs the tools.
 - **Runs as a service.** A LaunchAgent on macOS, a systemd user service on Linux.
 - **Prebuilt for 4 targets.** macOS and Linux on aarch64 and x86_64, each archive with a SHA-256 file. Windows builds from source.
 
@@ -86,7 +88,7 @@ brew install anatolykoptev/ox/oxmcp
 **Release archives.** Pick your target: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
 
 ```sh
-v=$(curl -fsSL https://api.github.com/repos/anatolykoptev/oxmcp/releases/latest | jq -r .tag_name | tr -d v)
+v=$(curl -fsSL https://api.github.com/repos/anatolykoptev/oxmcp/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
 t=aarch64-apple-darwin
 curl -fsSLO https://github.com/anatolykoptev/oxmcp/releases/download/v$v/oxmcp-$v-$t.tar.gz
 tar -xzf oxmcp-$v-$t.tar.gz
@@ -128,12 +130,13 @@ Run `~/mcp/tools/<name> --help` for a tool's arguments.
 **Several servers, a token and filters** in one mount:
 
 ```sh
+mkdir -p ~/mcp
 oxmcp mount ~/mcp \
   --server docs https://developers.openai.com/mcp --read-only-tools \
   --server internal https://mcp.example.com/mcp --bearer-token-file ~/.config/oxmcp/internal.token --deny-tool 'delete_*'
 ```
 
-Tools then appear as `~/mcp/docs/tools/...` and `~/mcp/internal/tools/...`. The token file must be owned by you with mode `0600`.
+Tools then appear as `~/mcp/docs/tools/...` and `~/mcp/internal/tools/...`. The token file must be a regular file that only you can access, for example mode `0600`.
 
 **Keep it mounted on macOS** with a LaunchAgent. It restarts the mount after a crash and starts it at login:
 
@@ -147,7 +150,7 @@ cat > ~/Library/LaunchAgents/run.oxmcp.mount.plist <<EOF
   <key>Label</key><string>run.oxmcp.mount</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/bin/oxmcp</string>
+    <string>$(command -v oxmcp)</string>
     <string>mount</string>
     <string>$HOME/.local/share/oxmcp/mnt</string>
     <string>--server</string><string>docs</string><string>https://developers.openai.com/mcp</string>
@@ -183,9 +186,9 @@ Stop it with `launchctl bootout gui/$(id -u)/run.oxmcp.mount`. Platform details:
 
 ## Security model
 
-- **Read-only volume, filtered tools.** Nothing can be written through the mount. A tool can still change data on its server, so narrow the calls with `--allow-tool`, `--deny-tool`, `--read-only-tools` or `--policy-command`.
-- **Tokens stay out of the environment.** OxMCP sends a bearer token only over `https://` or to a loopback host. It reads the token from a `0600` file or a program, so no environment variable has to hold it.
-- **Only your user can reach the mount.** FUSE does not set `allow_other`. The macOS NFS server listens on a private Unix socket in a `0700` directory and accepts only your UID or root.
+- **Read-only volume, filtered tools.** Nothing can be written through the mount. A tool can still change data on its server, so narrow the calls with `--allow-tool`, `--deny-tool` or `--policy-command`. `--read-only-tools` trusts the `readOnlyHint` that the server sets.
+- **Tokens need not touch the environment.** OxMCP sends a bearer token only over `https://` or to a loopback host. With `--bearer-token-file` or `--bearer-token-command` no environment variable holds it.
+- **Local mounts are yours alone.** FUSE does not set `allow_other`. The macOS NFS server listens on a private Unix socket in a `0700` directory and accepts only your UID or root. With virtio-fs, any process in the guest that can run the tools acts with the backend's credentials.
 - **A mounted server is trusted.** A `stdio://` server runs with your user's privileges, and its descriptions and results reach your shell and agent unchanged.
 
 [Security](https://github.com/anatolykoptev/oxmcp/blob/main/docs/security.md) lists what is and is not confined.
