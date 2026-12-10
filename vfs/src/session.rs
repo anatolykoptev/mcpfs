@@ -830,16 +830,22 @@ fn redact_endpoint(error: String, uri: &str) -> String {
     let Ok(mut url) = url::Url::parse(uri) else {
         return error;
     };
-    let full = url.to_string();
+    // The HTTP client prints the URL without its userinfo, and may drop the fragment.
+    let mut forms = vec![uri.to_owned(), url.to_string()];
+    let mut stripped = url.clone();
+    stripped.set_fragment(None);
+    forms.push(stripped.to_string());
     // Setting userinfo fails only on a URL that cannot carry it, which has none to drop.
     if url.set_username("").is_err() || url.set_password(None).is_err() {
         return error;
     }
-    url.set_query(None);
+    forms.push(url.to_string());
     url.set_fragment(None);
-    error
-        .replace(uri, url.as_str())
-        .replace(&full, url.as_str())
+    forms.push(url.to_string());
+    url.set_query(None);
+    forms
+        .into_iter()
+        .fold(error, |error, form| error.replace(&form, url.as_str()))
 }
 
 /// The `status` file: one tab-separated line per server, `name state since detail`.
@@ -904,6 +910,12 @@ mod tests {
         assert_eq!(
             shown,
             "error sending request for url (https://example.invalid/mcp): refused, retry https://example.invalid/mcp"
+        );
+        let sent =
+            "send failed for url (https://example.invalid/mcp?key=sekret): refused".to_owned();
+        assert_eq!(
+            redact_endpoint(sent, uri),
+            "send failed for url (https://example.invalid/mcp): refused"
         );
         assert_eq!(
             redact_endpoint(error, "not a url"),
