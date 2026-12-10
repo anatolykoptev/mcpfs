@@ -3,6 +3,37 @@
 
 On macOS oxmcp uses the NFS client built into the system. `oxmcp` serves a read-only NFSv3 export over a private Unix socket and mounts it with `/sbin/mount_nfs` as the current user. It needs no kernel extension, no macFUSE and no administrator rights. Mounting needs macOS 26 or later, the first release with `funmount`. It was tested on macOS 27 on Apple silicon. The layout, the Bash tool scripts and the search command are the Linux ones.
 
+## Install and quick start
+
+OxMCP mounts through the NFS client built into macOS, so it needs no kernel extension, macFUSE or administrator rights. It needs macOS 26 or later and was tested on macOS 27 on Apple silicon. Install it as described in the [README](../README.md#install). Keep `oxmcp` and `oxmcp-tool` in the same directory. macOS refuses to run binaries from an archive downloaded with a browser until you run `xattr -d com.apple.quarantine oxmcp oxmcp-tool`; `curl -LO` avoids it. The commands below use the paths of a source build.
+
+To build from source, install the Xcode command line tools and stable Rust.
+
+```bash
+cargo build --locked --release -p oxmcp -p oxmcp-tool
+target/release/oxmcp mount https://developers.openai.com/mcp ~/openai-docs
+```
+
+The mountpoint is an empty directory that you own, or a new directory that oxmcp creates and removes. The volume is read-only and the mount runs in the foreground. Press Ctrl+C to unmount. Run tools from a second terminal, as on Linux.
+
+```bash
+ls ~/openai-docs/tools
+~/openai-docs/tools/search_openai_docs --query 'Responses API streaming' --limit=1
+~/openai-docs/search 'streaming'
+```
+
+To run the mount in the background, start it with `&` and stop it with `oxmcp unmount PID` or `umount MOUNTPOINT`. This example uses the bundled test server. Run it from the repository root.
+
+```bash
+target/release/oxmcp mount stdio:// ~/mcp-demo -- python3 tests/mcp_server.py &
+pid=$!
+until [ -e ~/mcp-demo/search ]; do kill -0 "$pid" || break; sleep 0.1; done
+~/mcp-demo/tools/do_stuff --help
+target/release/oxmcp unmount "$pid"
+```
+
+Tools are the Linux Bash scripts. `oxmcp-tool` calls them through the mounted file system itself, so they also work in sandboxes that deny network and socket access. In a local test, a command-line coding tool ran them inside its sandbox, which denied network access. The macOS NFS client reads a file only up to its reported size, so OxMCP reads a resource when its size is requested, and `ls`, `stat` or Finder can fetch the resources they list. The timeouts and limits of those fetches are in [Files and sizes](#files-and-sizes). Names are case-sensitive and extended attributes are unavailable. The sections below describe the macOS design, limits and tool calls.
+
 ## Pieces
 
 | Piece | Linux | macOS |
@@ -25,10 +56,20 @@ oxmcp mount ~/mcp --server docs https://developers.openai.com/mcp --server local
 - Keep `oxmcp-tool` next to `oxmcp`. The tool scripts call `oxmcp-tool` by its absolute path, so leave both files in place while a mount is active.
 - The mountpoint is an empty directory owned by the current user, or a new directory inside an existing one. oxmcp creates a missing directory and removes it after unmounting if it is still the same directory. If opening the newly created directory fails, it is left in place. A symbolic link is rejected. oxmcp checks the directory's device and inode right before mounting, mounts with `nofollow` and verifies that the volume covers the checked directory.
 - The mount is read-only and runs in the foreground. Ctrl+C, SIGTERM, SIGHUP, `oxmcp unmount PID` or `umount MOUNTPOINT` stops it. When the volume is ready, oxmcp writes `Mounted PATH (PID N)` to stderr. If the volume is unmounted from outside, oxmcp notices and exits.
-- Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`. Put `--request-timeout SECONDS` after `mount` to set the default deadline for `resources/read` and `tools/call` (5 seconds). Within a named server's options, put the flag before `--command` to override the default for that server.
-- An HTTP server can use `--bearer-token-command PROGRAM` to refresh its bearer token. Put it after the URI and mountpoint, or in one named server's options. The program takes no arguments or stdin and prints a token or `{"token":"…","expires_in":SECONDS}`. It has ten seconds to exit successfully. The mount stops its process group on exit, timeout or cancellation, reads up to 64 KiB of stdout and discards stderr so credentials written there stay out of diagnostics.
-- Put `--policy-command PROGRAM` after `mount` and before the URI or mountpoint to check every tool call. The policy runs in its own process group and reads one JSON document on stdin, bounded to 8 MiB including the call metadata. The complete write and a successful exit must finish within five seconds by default. Add `--policy-timeout SECONDS` with the policy command to change the limit. Fractional seconds are allowed up to 300. A nonzero exit can report a reason on the first line of stdout. Closing the tool handle while the policy is running stops the process group. The mounting process's bearer-token variables are removed from the policy environment.
-- Put `--allow-tool PATTERN`, `--deny-tool PATTERN` and `--read-only-tools` after the mountpoint and before `--`, or after a named server's URI and before `--command`.
+- A server that fails to start leaves the mount up with an empty directory, and `status` at the root says why; see [Linux](linux.md#mount-multiple-servers). A command-line mistake still exits with a nonzero status. To start the mount at login and restart it after such an exit, use a LaunchAgent with `KeepAlive` set to `SuccessfulExit` false, a `ThrottleInterval` of 10 and a `StandardErrorPath`:
+
+  ```xml
+  <key>KeepAlive</key>
+  <dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardErrorPath</key>
+  <string>/tmp/oxmcp.log</string>
+  ```
+- Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`; see [Linux](linux.md#mount-multiple-servers) for their placement.
+- A `--bearer-token-command` program runs in its own process group, which the mount stops on exit, timeout or cancellation. Its rules are in [Security](security.md#bearer-token-command).
+- A `--policy-command` program runs in its own process group. Closing the tool handle while it runs stops that group. Its rules are in [Security](security.md#tool-call-policy).
+- Tool filters are described in [Security](security.md#tool-filters).
 - Each mount has a private runtime directory `oxmcp-PID.XXXXXX` under `$TMPDIR` (or the system temporary directory if unset), created with mode 0700. oxmcp falls back to `/tmp` (shown as `/private/tmp`) only if the full path to `control.sock` under the canonical temporary directory exceeds 103 bytes. Other failures under `$TMPDIR` are errors. The directory holds `nfs.sock` for NFS and `control.sock` for `oxmcp unmount PID`, both with mode 0600, and is removed on exit. The unmount client and the daemon check that the other side runs as the same user. There is no TCP listener.
 - The NFS server accepts only `AUTH_SYS` requests whose UID is the mounting user's or 0. Together with the private socket this keeps other local users out.
 - The volume is mounted with `vers=3,proto=ticotsord,ro,nobrowse,nofollow,locallocks,rdirplus,soft,intr,timeo=10,retrans=5,deadtimeout=10,retrycnt=0,actimeo=1,mutejukebox`. `nobrowse` keeps it out of the Finder sidebar. It appears in `mount` as an `nfs` volume whose source is the socket path.

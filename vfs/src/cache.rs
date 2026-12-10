@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
+use rmcp::model::ProtocolVersion;
 use tokio::sync::{OnceCell, watch};
 
 use crate::mcp::{self, Client};
@@ -137,9 +138,24 @@ impl State {
 pub(crate) struct Cache {
     state: Arc<Mutex<State>>,
     interests: Arc<OnceLock<watch::Sender<VecDeque<Arc<str>>>>>,
+    offer: Option<ProtocolVersion>,
 }
 
 impl Cache {
+    /// A cache whose session offers `version` at `initialize`.
+    pub(crate) fn offering(version: ProtocolVersion) -> Self {
+        Self {
+            offer: Some(version),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn offered_version(&self) -> ProtocolVersion {
+        self.offer
+            .clone()
+            .unwrap_or(ProtocolVersion::LATEST_WITH_INITIALIZE)
+    }
+
     pub(crate) fn clear(&self) {
         let stale = std::mem::take(&mut *self.state.lock().unwrap());
         drop(stale);

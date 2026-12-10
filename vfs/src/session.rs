@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
@@ -216,6 +216,13 @@ impl Server {
             server.token_source_count() <= 1,
             "use only one of --bearer-token-env, --bearer-token-file and --bearer-token-command"
         );
+        if server.uri != "stdio://" {
+            let endpoint = url::Url::parse(&server.uri).context("invalid server URI")?;
+            ensure!(
+                matches!(endpoint.scheme(), "http" | "https"),
+                "expected an http(s) endpoint or stdio://"
+            );
+        }
         if server.uri == "stdio://" {
             ensure!(
                 !server.command.is_empty(),
@@ -256,7 +263,6 @@ impl Server {
             return Ok(());
         }
         let label = self.name.as_deref().unwrap_or("MCP server");
-        // An unparseable URI is reported by connect.
         let Ok(url) = url::Url::parse(&self.uri) else {
             return Ok(());
         };
@@ -594,31 +600,74 @@ fn parse_mount_options<'a>(
     ))
 }
 
-struct StartupFailure {
-    error: anyhow::Error,
-    service: Option<Box<mcp::Session>>,
+/// How one server's startup ended, as shown in the mount's `status` file.
+pub(crate) struct ServerStatus {
+    pub(crate) name: Option<String>,
+    pub(crate) since: SystemTime,
+    pub(crate) outcome: Result<(), String>,
+}
+
+struct Started {
+    tree: tree::Tree,
+    service: Option<mcp::Session>,
+    status: ServerStatus,
 }
 
 async fn start_server(
     mut server: Server,
-    token: Option<String>,
     token_envs: Arc<[String]>,
     mut cancelled: watch::Receiver<()>,
     tools: &ToolForm,
     paths: tree::Paths,
-) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
+) -> Result<Started> {
+    let bytes = paths.bytes.clone();
+    let naming = paths.naming();
+    let name = server.name.clone();
+    let (tree, service, outcome) =
+        match connect_server(&mut server, &token_envs, &mut cancelled, tools, paths).await {
+            Ok((tree, service)) => (tree, Some(service), Ok(())),
+            Err(error) => {
+                let error = redact_endpoint(format!("{error:#}"), &server.uri);
+                report(format_args!("{error}"));
+                (tree::Tree::empty(bytes, naming)?, None, Err(error))
+            }
+        };
+    Ok(Started {
+        status: ServerStatus {
+            name,
+            since: SystemTime::now(),
+            outcome,
+        },
+        tree,
+        service,
+    })
+}
+
+async fn connect_server(
+    server: &mut Server,
+    token_envs: &Arc<[String]>,
+    cancelled: &mut watch::Receiver<()>,
+    tools: &ToolForm,
+    paths: tree::Paths,
+) -> Result<(tree::Tree, mcp::Session)> {
+    let label = server.name.clone().unwrap_or_else(|| "MCP server".into());
+    #[cfg(unix)]
+    server
+        .check_token_file()
+        .with_context(|| format!("connecting to {label}"))?;
+    let token = server
+        .bearer_token()
+        .with_context(|| format!("connecting to {label}"))?;
+    server
+        .check_bearer_transport(token.is_some())
+        .with_context(|| format!("connecting to {label}"))?;
     let auth = server.auth(token.as_deref(), token_envs.clone());
-    let label = server.name.as_deref().unwrap_or("MCP server");
-    let connect = mcp::connect(&server.uri, &server.command, auth, &token_envs);
+    let connect = mcp::connect(&server.uri, &server.command, auth, token_envs);
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
         result = connect => result.with_context(|| format!("connecting to {label}")),
-    }
-    .map_err(|error| StartupFailure {
-        error,
-        service: None,
-    })?;
+    }?;
     let discover = async {
         tokio::time::timeout(
             mcp::TIMEOUT,
@@ -638,20 +687,23 @@ async fn start_server(
         result = discover => result.with_context(|| format!("discovering {label}")),
     };
     match tree {
-        Ok(tree) => Ok((server.name, tree, service)),
-        Err(error) => Err(StartupFailure {
-            error,
-            service: Some(Box::new(service)),
-        }),
+        Ok(tree) => Ok((tree, service)),
+        Err(error) => {
+            if let Err(close) = service.cancel().await {
+                report(format_args!("closing {label}: {close:#}"));
+            }
+            Err(error)
+        }
     }
 }
 
 /// Keeps the MCP clients and their resource watchers alive for a mounted VFS.
-pub struct Sessions(pub(crate) Vec<mcp::Session>);
+/// A server that failed to start has no session.
+pub struct Sessions(pub(crate) Vec<Option<mcp::Session>>);
 
 impl Sessions {
     pub async fn shutdown(self) -> Result<()> {
-        stop_servers(self.0).await
+        stop_servers(self.0.into_iter().flatten().collect()).await
     }
 }
 
@@ -672,41 +724,30 @@ pub(crate) async fn start_servers(
     naming: NamingPolicy,
     tools: ToolForm,
     stop: impl Future<Output = ()>,
-) -> Result<Option<(tree::Tree, Sessions)>> {
+) -> Result<Option<(tree::Tree, Sessions, Vec<ServerStatus>)>> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
         "multiple MCP servers require names"
     );
-    #[cfg(unix)]
-    servers.iter().try_for_each(Server::check_token_file)?;
     let names = servers.iter().filter_map(|server| server.name.as_deref());
     let paths = tree::Paths::for_mount_options(servers.len(), names, naming, &tools)?;
-    let tokens: Vec<_> = servers
-        .iter()
-        .map(Server::bearer_token)
-        .collect::<Result<_>>()?;
-    for (server, token) in servers.iter().zip(&tokens) {
-        server.check_bearer_transport(token.is_some())?;
-    }
     let token_envs = token_environment(&servers);
     let (cancel, cancelled) = watch::channel(());
     let mut pending = JoinSet::new();
-    for (index, ((server, token), paths)) in servers.into_iter().zip(tokens).zip(paths).enumerate()
-    {
+    for (index, (server, paths)) in servers.into_iter().zip(paths).enumerate() {
         let token_envs = token_envs.clone();
         let cancelled = cancelled.clone();
         let tools = tools.clone();
         pending.spawn(async move {
             (
                 index,
-                start_server(server, token, token_envs, cancelled, &tools, paths).await,
+                start_server(server, token_envs, cancelled, &tools, paths).await,
             )
         });
     }
     let mut started = Vec::new();
     let mut failure = None;
-    let mut incomplete = Vec::new();
     let mut stop_requested = false;
     tokio::pin!(stop);
     loop {
@@ -725,10 +766,7 @@ pub(crate) async fn start_servers(
                 started.push((index, server));
                 continue;
             }
-            Ok((_, Err(StartupFailure { error, service }))) => {
-                incomplete.extend(service.map(|service| *service));
-                error
-            }
+            Ok((_, Err(error))) => error,
             Err(error) => error.into(),
         };
         if failure.is_none() {
@@ -737,8 +775,11 @@ pub(crate) async fn start_servers(
         }
     }
     if stop_requested || failure.is_some() {
-        incomplete.extend(started.into_iter().map(|(_, (_, _, service))| service));
-        let stopped = stop_servers(incomplete).await;
+        let services = started
+            .into_iter()
+            .filter_map(|(_, server)| server.service)
+            .collect();
+        let stopped = stop_servers(services).await;
         if stop_requested {
             return stopped.map(|()| None);
         }
@@ -746,10 +787,14 @@ pub(crate) async fn start_servers(
     }
     // The merged tree records each backend by its position in the services slice.
     started.sort_unstable_by_key(|(index, _)| *index);
-    let (mut catalogs, services): (Vec<_>, Vec<_>) = started
-        .into_iter()
-        .map(|(_, (name, tree, service))| ((name, tree), service))
-        .unzip();
+    let mut catalogs = Vec::with_capacity(started.len());
+    let mut services = Vec::with_capacity(started.len());
+    let mut statuses = Vec::with_capacity(started.len());
+    for (_, server) in started {
+        catalogs.push((server.status.name.clone(), server.tree));
+        services.push(server.service);
+        statuses.push(server.status);
+    }
     let tree = if catalogs.len() == 1 && catalogs[0].0.is_none() {
         Ok(catalogs.pop().unwrap().1)
     } else {
@@ -761,59 +806,146 @@ pub(crate) async fn start_servers(
         )
     };
     let tree = tree.and_then(|mut tree| {
+        tree.add_status()?;
         tree.finish(&tools)?;
         Ok(tree)
     });
     match tree {
         Ok(tree) => {
-            for service in &services {
+            for service in services.iter().flatten() {
                 mcp::watch_resources(service);
             }
-            Ok(Some((tree, Sessions(services))))
+            Ok(Some((tree, Sessions(services), statuses)))
         }
         Err(error) => {
-            let _ = stop_servers(services).await;
+            let _ = stop_servers(services.into_iter().flatten().collect()).await;
             Err(error)
         }
     }
+}
+
+/// Drop userinfo, query and fragment from every copy of the server URL in an error text: the
+/// text is printed and served in the `status` file, and a URL can carry a credential.
+fn redact_endpoint(error: String, uri: &str) -> String {
+    let Ok(mut url) = url::Url::parse(uri) else {
+        return error;
+    };
+    // The HTTP client prints the URL without its userinfo, and may drop the fragment.
+    let mut forms = vec![uri.to_owned(), url.to_string()];
+    let mut stripped = url.clone();
+    stripped.set_fragment(None);
+    forms.push(stripped.to_string());
+    // Setting userinfo fails only on a URL that cannot carry it, which has none to drop.
+    if url.set_username("").is_err() || url.set_password(None).is_err() {
+        return error;
+    }
+    forms.push(url.to_string());
+    url.set_fragment(None);
+    forms.push(url.to_string());
+    url.set_query(None);
+    forms
+        .into_iter()
+        .fold(error, |error, form| error.replace(&form, url.as_str()))
+}
+
+/// The `status` file: one tab-separated line per server, `name state since detail`.
+pub(crate) fn render_status(statuses: &[ServerStatus]) -> Vec<u8> {
+    let mut out = String::new();
+    for status in statuses {
+        let (state, detail) = match &status.outcome {
+            Ok(()) => ("ready", ""),
+            Err(error) => ("failed", error.as_str()),
+        };
+        let detail = detail.replace(['\t', '\n'], " ");
+        out.push_str(&format!(
+            "{}\t{state}\t{}\t{detail}\n",
+            status
+                .name
+                .as_deref()
+                .unwrap_or("-")
+                .replace(['\t', '\n'], " "),
+            rfc3339(status.since),
+        ));
+    }
+    out.into_bytes()
+}
+
+fn rfc3339(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let shifted = days + 719_468;
+    let era = shifted / 146_097;
+    let day_of_era = shifted % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn failed_server_cancels_pending_startup() {
-        let args = [
-            "/mount",
-            "--server",
-            "unresponsive",
-            "stdio://",
-            "--command",
-            "/bin/sh",
-            "-c",
-            "while IFS= read -r line; do :; done",
-            "--server",
-            "invalid",
-            "bad://unsupported",
-        ]
-        .map(OsString::from);
-        let (_, servers, _) = parse_mount(&args).unwrap();
-        let error = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            start_servers(
-                servers,
-                NamingPolicy::Posix,
-                ToolForm::bash("oxmcp-tool"),
-                std::future::pending(),
-            ),
-        )
-        .await
-        .expect("failure should cancel the unresponsive peer")
-        .err()
-        .expect("invalid endpoint must fail");
-        assert_eq!(error.to_string(), "connecting to invalid");
+    #[test]
+    fn an_endpoint_credential_never_reaches_a_startup_error() {
+        let uri = "https://user:hunter2@example.invalid/mcp?key=sekret#frag";
+        let error = format!("error sending request for url ({uri}): refused, retry {uri}");
+        let shown = redact_endpoint(error.clone(), uri);
+        assert_eq!(
+            shown,
+            "error sending request for url (https://example.invalid/mcp): refused, retry https://example.invalid/mcp"
+        );
+        let sent =
+            "send failed for url (https://example.invalid/mcp?key=sekret): refused".to_owned();
+        assert_eq!(
+            redact_endpoint(sent, uri),
+            "send failed for url (https://example.invalid/mcp): refused"
+        );
+        assert_eq!(
+            redact_endpoint(error, "not a url"),
+            format!("error sending request for url ({uri}): refused, retry {uri}")
+        );
+    }
+
+    #[test]
+    fn a_status_row_keeps_one_line_and_four_columns() {
+        let status = ServerStatus {
+            name: Some("a\tb\nc".into()),
+            since: SystemTime::UNIX_EPOCH,
+            outcome: Err("x\ty\nz".into()),
+        };
+        assert_eq!(
+            String::from_utf8(render_status(&[status])).unwrap(),
+            "a b c\tfailed\t1970-01-01T00:00:00Z\tx y z\n"
+        );
+    }
+
+    #[test]
+    fn an_unsupported_scheme_is_rejected_at_parse() {
+        let args = ["/mount", "--server", "invalid", "bad://unsupported"].map(OsString::from);
+        let error = parse_mount(&args)
+            .err()
+            .expect("a bad scheme must not parse");
+        assert_eq!(
+            error.to_string(),
+            "expected an http(s) endpoint or stdio://"
+        );
     }
 
     #[test]
@@ -1733,27 +1865,32 @@ mod tests {
         assert!(parse_mount(&stdio).is_err());
     }
 
-    async fn start_error(extra: &[&str], uri: &str) -> String {
+    /// Mount one failing server and return the detail of its `failed` status line.
+    async fn degraded_detail(extra: &[&str], uri: &str) -> String {
         let args: Vec<OsString> = ["/mnt", "--server", "api", uri]
             .into_iter()
             .chain(extra.iter().copied())
             .map(Into::into)
             .collect();
         let (_, servers, _) = parse_mount(&args).unwrap();
-        let error = start_servers(
+        let (_, sessions, statuses) = start_servers(
             servers,
             NamingPolicy::Posix,
             ToolForm::bash("oxmcp-tool"),
             std::future::pending(),
         )
         .await
-        .err()
-        .expect("startup must fail: nothing serves these URLs");
-        format!("{error:#}")
+        .unwrap()
+        .expect("a failed server must not fail the mount");
+        assert!(sessions.0.iter().all(Option::is_none));
+        statuses[0]
+            .outcome
+            .clone()
+            .expect_err("startup must fail: nothing serves these URLs")
     }
 
     #[tokio::test]
-    async fn a_bearer_token_is_refused_over_plain_http_to_a_remote_host() {
+    async fn a_bearer_token_over_plain_http_to_a_remote_host_degrades_the_server() {
         // The helper never runs: the transport check comes first.
         let command = ["--bearer-token-command", "/nonexistent-helper"];
         for uri in [
@@ -1762,7 +1899,7 @@ mod tests {
             "http://[2001:db8::1]/mcp",
             "http://localhost.example.invalid/mcp",
         ] {
-            let error = start_error(&command, uri).await;
+            let error = degraded_detail(&command, uri).await;
             assert!(
                 error.contains("api: refusing to send a bearer token over plain http"),
                 "{uri}: {error}"
@@ -1778,28 +1915,34 @@ mod tests {
             "https://127.0.0.1:1/mcp",
             "https://example.invalid/mcp",
         ] {
-            let error = start_error(&command, uri).await;
+            let error = degraded_detail(&command, uri).await;
             assert!(!error.contains("plain http"), "{uri}: {error}");
         }
     }
 
     #[tokio::test]
-    async fn a_bearer_token_cannot_be_combined_with_url_credentials() {
+    async fn a_bearer_token_combined_with_url_credentials_degrades_the_server() {
         let command = ["--bearer-token-command", "/nonexistent-helper"];
-        for uri in [
-            "https://user:hunter2@example.invalid/mcp",
-            "http://user@127.0.0.1:1/mcp",
-        ] {
-            let error = start_error(&command, uri).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = format!("http://user@{}/mcp", listener.local_addr().unwrap());
+        for uri in ["https://user:hunter2@example.invalid/mcp", local.as_str()] {
+            let error = degraded_detail(&command, uri).await;
             assert!(
                 error.contains("api: a bearer token cannot be combined"),
                 "{uri}: {error}"
             );
             assert!(!error.contains("hunter2"), "{error}");
         }
+        assert!(
+            futures::FutureExt::now_or_never(listener.accept()).is_none(),
+            "the server was dialled despite the refused token"
+        );
         // Without a token source the URL is the caller's business.
-        let error = start_error(&[], "http://user:pw@127.0.0.1:1/mcp").await;
+        let error = degraded_detail(&[], "http://user:pw@127.0.0.1:1/mcp").await;
         assert!(!error.contains("bearer token"), "{error}");
+        let error = degraded_detail(&[], "http://127.0.0.1:1/mcp?key=sekret").await;
+        assert!(error.contains("127.0.0.1"), "{error}");
+        assert!(!error.contains("sekret"), "{error}");
     }
 
     /// The handshake of a mount started with a token file reaches the server with the file's
@@ -1834,7 +1977,7 @@ mod tests {
             String::from_utf8_lossy(&seen).to_lowercase()
         };
         let extra = ["--bearer-token-file", path.to_str().unwrap()];
-        let start = start_error(&extra, &uri);
+        let start = degraded_detail(&extra, &uri);
         // Only the first request matters; startup may keep retrying after it.
         let headers = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             tokio::select! {
@@ -1857,13 +2000,13 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_token_file_is_refused_over_plain_http_to_a_remote_host() {
+    async fn a_token_file_over_plain_http_to_a_remote_host_degrades_the_server() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
         std::fs::write(&path, "fixture-token\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let error = start_error(
+        let error = degraded_detail(
             &["--bearer-token-file", path.to_str().unwrap()],
             "http://example.invalid/mcp",
         )
@@ -1927,36 +2070,21 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn unusable_token_file_fails_startup_naming_server_and_path() {
+    async fn an_unusable_token_file_degrades_the_server_naming_it_and_the_path() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
         std::fs::write(&path, "hunter2hunter2\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let args: Vec<OsString> = [
-            "/mount",
-            "--server",
-            "secured",
-            // Nothing listens here: reaching the network would give a different error.
-            "http://127.0.0.1:1/mcp",
-            "--bearer-token-file",
-            path.to_str().unwrap(),
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .collect();
-        let (_, servers, _) = parse_mount(&args).unwrap();
-        let error = start_servers(
-            servers,
-            NamingPolicy::Posix,
-            ToolForm::bash("oxmcp-tool"),
-            std::future::pending(),
-        )
-        .await
-        .err()
-        .unwrap();
-        let text = format!("{error:#}");
-        assert!(text.contains("bearer token for secured"), "{text}");
+        // A refused server must never be dialled: the listener's backlog sees any attempt.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let text = degraded_detail(&["--bearer-token-file", path.to_str().unwrap()], &uri).await;
+        assert!(
+            futures::FutureExt::now_or_never(listener.accept()).is_none(),
+            "the server was dialled despite the unusable token file"
+        );
+        assert!(text.contains("bearer token for api"), "{text}");
         assert!(text.contains(path.to_str().unwrap()), "{text}");
         assert!(!text.contains("hunter2"), "{text}");
     }

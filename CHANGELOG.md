@@ -1,5 +1,7 @@
 # Changelog
 
+All notable changes to OxMCP are listed here, newest first.
+
 ## [0.4.0](https://github.com/anatolykoptev/oxmcp/compare/v0.3.2...v0.4.0) (2026-12-09)
 
 
@@ -21,4 +23,3 @@
 
 * one oxmcp binary, rename to OxMCP, attribute upstreams ([#9](https://github.com/anatolykoptev/oxmcp/issues/9)) ([36422a7](https://github.com/anatolykoptev/oxmcp/commit/36422a75699d68491a41af9534fb5f5c727d6cd1))
 
-## Changelog

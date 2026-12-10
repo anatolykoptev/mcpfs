@@ -65,3 +65,23 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 3
+
+  repo-standards:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+
+      - name: Check required documents and personal data
+        uses: anatolykoptev/repo-standards@e6f8993ca6f8f9e4f97560e2b0c80f03b9b850a5 # v0.5.1
+        with:
+          history: true

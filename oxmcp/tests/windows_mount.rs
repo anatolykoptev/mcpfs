@@ -267,7 +267,10 @@ fn check_shells(root: &Path) -> Result<()> {
         powershell(root, r#".\search.exe --tools 'bad/tool'"#)?,
         bash(root, "./search.exe --tools 'bad/tool'")?,
     ] {
-        assert_eq!(stdout(&output)?.trim(), "tools/bad%2Ftool.exe");
+        assert_eq!(
+            stdout(&output)?.trim(),
+            "tools/bad%2Ftool.exe\tReturn the arguments"
+        );
     }
     Ok(())
 }
@@ -298,7 +301,10 @@ fn check_console_output(root: &Path, work: &Path) -> Result<()> {
 }
 
 fn check_files(root: &Path, work: &Path) -> Result<()> {
-    assert_eq!(list(root)?, ["resources", "search.exe", "skills", "tools"]);
+    assert_eq!(
+        list(root)?,
+        ["resources", "search.exe", "skills", "status", "tools"]
+    );
     assert_eq!(
         list(&root.join("tools"))?,
         [

@@ -101,12 +101,14 @@ pub enum Descriptor {
     },
 }
 
-/// A mount-relative path and its case-folded search terms.
+/// A mount-relative path, its case-folded search terms and a one-line description.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SearchRow {
     pub namespace: String,
     pub path: String,
     pub searchable: String,
+    #[serde(default)]
+    pub summary: String,
 }
 
 struct ToolHelp<'a> {

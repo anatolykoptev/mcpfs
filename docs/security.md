@@ -1,0 +1,74 @@
+<!-- Modified in OxMCP. -->
+# Security
+
+OxMCP gives a shell, and so an agent, direct access to the tools of the MCP servers you mount. This page states what the mount does and does not protect, and the options that narrow what an agent can do. To report a vulnerability, see [SECURITY.md](../SECURITY.md).
+
+## What read-only means
+
+The volume is read-only. Nothing can create, change or delete a file through the mount: Linux mounts it `ro,nodev,nosuid`, and the macOS NFS export is mounted `ro`.
+
+Read-only describes the filesystem, not the tools. A tool file is a command; running it sends an MCP `tools/call` to the server, and the server can change its own data, send messages or spend money. Limit what an agent can call with the [tool filters](#tool-filters) and the [call policy](#tool-call-policy).
+
+## What is not confined
+
+- **A mounted server is trusted.** Mounting processes the server's catalog at once, before you open a file or run a tool. A slow or faulty server can delay startup for every server on the mount. Text a server returns, including tool descriptions and results, reaches your shell and your agent unchanged: a malicious server can try to steer an agent through it.
+- **A stdio server runs as you.** `stdio://` starts the program you name with your user's privileges and file access. OxMCP puts the process in its own process group on macOS and a Job Object on Windows, so unmounting stops it; it does not sandbox it.
+- **Whoever can run a mounted tool acts with the mount's credentials.** Every call goes through the mounting process's session, so a bearer token the mount holds applies to any local process that can execute the tool. On Linux the FUSE mount does not set `allow_other`, so by default only the mounting user can access it. On macOS the NFS server listens on a private Unix socket in a 0700 runtime directory, and the socket's permissions decide who can connect; the server also accepts only requests whose `AUTH_SYS` UID is the mounting user's or root ([macOS](macos.md#mounting)). For virtio-fs, every process in the guest that can execute the mounted tools acts with the backend's credentials.
+- **Filters apply to tools only.** `--allow-tool`, `--deny-tool` and `--read-only-tools` decide which tools are mounted. Resources and skills are unchanged, and the policy command sees tool calls only.
+- **A timeout cancels on a best-effort basis.** When a tool call exceeds `--request-timeout`, OxMCP stops waiting and sends a cancellation. The server may already have changed state, and a server that resumes reading may still run the call.
+
+## Bearer tokens
+
+An HTTP server takes at most one token source, and `stdio://` servers take none:
+
+| Source | Use | Platform |
+| --- | --- | --- |
+| `--bearer-token-file PATH` | Reads the token from a file on every request, so a rotated token needs no remount. | Linux, macOS |
+| `--bearer-token-command PROGRAM` | Runs a program that prints the token. | Linux, macOS, Windows |
+| `--bearer-token-env VAR` | Reads the token from an environment variable of the mounting process. Valid in the named form (`--server NAME URI`). | Linux, macOS, Windows |
+
+In the single-server form with no option, `OXMCP_BEARER_TOKEN` is the token. `MCPFS_BEARER_TOKEN` is a deprecated alias (see the [README](../README.md#mount-options)). A named server never reads either default variable; give it one of the options above.
+
+Prefer the file or the command. An environment variable is inherited by child processes and readable through `/proc/PID/environ`. OxMCP removes `OXMCP_BEARER_TOKEN` and `MCPFS_BEARER_TOKEN` from its own environment at startup, so nothing it starts afterwards inherits them.
+
+OxMCP refuses to send a token over plain `http://` unless the host is loopback, and refuses a token together with credentials embedded in the server URL. Both checks run before any connection; a refused server is listed as failed in `status` and is never dialled. Use `https://` for every other server.
+
+### Token file
+
+`--bearer-token-file PATH` must name a regular file owned by the running user with no group or world access (for example mode `0600` or `0400`) and at most 16 KiB. It holds one non-empty line of printable ASCII, with an optional trailing newline. The mount checks the file at startup. If it is unusable, that server never connects and is listed as failed in the `status` file with an error that names the path, never the contents. The checks run on the opened file, so replacing the path after the check cannot swap in another file; the file's contents are read again on every request.
+
+### Bearer token command
+
+`--bearer-token-command PROGRAM` gets the token of an HTTP server from a program. Put it after the mountpoint in the single-server form or among a named server's options. It replaces the environment variable for that server.
+
+The program runs without arguments. Its environment has neither `OXMCP_BEARER_TOKEN`, `MCPFS_BEARER_TOKEN` nor the variables named by any `--bearer-token-env` on the mount. It must exit with status 0 within 10 seconds and print either the token or a JSON object such as `{"token":"…","expires_in":3600}` to stdout, at most 64 KiB. Its stderr is discarded. OxMCP keeps a plain token for 5 minutes. A JSON token is renewed 10 seconds before `expires_in` runs out, and is kept for at most 24 hours. Concurrent requests share one run of the program. When the server answers HTTP 401, OxMCP runs the program again and retries the request once with the new token.
+
+## Tool filters
+
+Put filters after the mountpoint in the single-server form, before `--` for stdio. In the named form, put them after that server's `--server NAME URI` and before its `--command`.
+
+- Repeat `--allow-tool PATTERN` to mount only tools that match at least one allow pattern.
+- Repeat `--deny-tool PATTERN` to hide tools that match any deny pattern. Deny wins over allow. A deny pattern that matches no tool prints one line at startup, so a typo is visible. `--exclude-tool` is a deprecated alias of `--deny-tool` (see the [README](../README.md#mount-options)).
+- Use `--read-only-tools` once per server to mount only tools whose `annotations.readOnlyHint` is `true`. The server sets this hint, and OxMCP does not verify it. A server you do not trust can mark a write tool as read-only.
+
+Patterns match the full MCP tool name before filename escaping. `*` matches any number of characters, including zero. `?` matches one Unicode scalar. All other characters are literal. Matching is case-sensitive, with no escaping or character classes. Quote patterns so the shell passes them as written.
+
+```bash
+oxmcp mount https://example.com/mcp /tmp/mcp --allow-tool 'list_*' --allow-tool 'get_*'
+```
+
+Filters decide which tools are mounted. Resources and skills are unchanged. `--policy-command` can still check each call.
+
+## Tool call policy
+
+`--policy-command PROGRAM` asks a program before each tool call. Put it directly after `mount` in either form. For virtio-fs, put it after `--guest-helper`, `--uid` and `--gid`. It applies to every server on the mount.
+
+For each call the program receives one line of JSON on stdin and no arguments:
+
+```json
+{"version":1,"event":"tools/call","server":"docs","tool":"search_openai_docs","arguments":{"query":"streaming"}}
+```
+
+`server` is `null` in the single-server form. Exit status 0 before the time limit allows the call. The default is 5 seconds. Add `--policy-timeout SECONDS` with `--policy-command` directly after `mount` to allow more time, for example when the program asks a person to approve the call. The value can be fractional and must be positive and at most 300 seconds.
+
+Any other status, a timeout or a failure to start the program blocks the call, and the server never receives the request. The tool then fails with `denied by policy:` and a reason. On a nonzero exit the reason is the first line of the program's stdout, without control characters and up to 512 characters, or the exit status when that line is empty. A timeout and a failure to start have their own messages. The program does not see `OXMCP_BEARER_TOKEN`, `MCPFS_BEARER_TOKEN` or the variables named by `--bearer-token-env`, and its stderr is discarded. Cancelling the tool call stops the program.

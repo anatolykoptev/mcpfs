@@ -159,7 +159,10 @@ fn named_windows_mount_indexes_merged_aliases_and_scoped_published_paths() {
         };
         let mut out = Vec::new();
         assert!(search_index(&index, &["--tools".into(), "CASES".into()], &mut out).unwrap());
-        assert_eq!(out, format!("{directory}/tools/lookup.exe\n").as_bytes());
+        assert_eq!(
+            out,
+            format!("{directory}/tools/lookup.exe\tFind cases\n").as_bytes()
+        );
         assert!(Arc::ptr_eq(
             &image,
             &executable(&tree, at(&tree, &path)).image
@@ -328,4 +331,21 @@ fn parent_shortening_accounts_for_accumulated_case_escapes() {
             .all(|row| windows_names::units(&row.path) <= windows_names::MAX_PATH)
     );
     at(&tree, path);
+}
+
+#[test]
+fn the_status_file_gets_no_scoped_search() {
+    let form = ToolForm::Executable(Arc::from(vec![0; 1024]));
+    let names = ["alpha", "beta"];
+    let built: Vec<_> = names
+        .into_iter()
+        .zip(paths(&names, &form))
+        .map(|(name, path)| (name.into(), Tree::build(path).unwrap()))
+        .collect();
+    let mut tree = Tree::merge(built).unwrap();
+    tree.add_status().unwrap();
+    tree.finish(&form).unwrap();
+    let status = tree.node(at(&tree, "status")).unwrap();
+    assert!(status.children.is_empty());
+    assert!(tree.child(tree.node(ROOT).unwrap(), "search.exe").is_some());
 }
