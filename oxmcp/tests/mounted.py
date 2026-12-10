@@ -28,9 +28,10 @@ def invoke(path, value, *, expected=0):
 
 
 def run_search(root, *args, env=None):
-    return subprocess.check_output(
+    output = subprocess.check_output(
         [root / "search", *args], text=True, timeout=10, env=env
-    ).splitlines()
+    )
+    return [line.split("\t", 1)[0] for line in output.splitlines()]
 
 
 def check_shebang(script, root):
@@ -56,6 +57,9 @@ def check_search(root, request_log):
     assert "skills/org/demo/SKILL.md" in run_search(root, "--skills", "FIXTURE SKILL")
     assert run_search(root, "--tools", "fixture skill") == []
     assert run_search(root, "--tools", "--resources", "lookup") == ["tools/lookup"]
+    assert subprocess.check_output(
+        [root / "search", "--tools", "lookup"], text=True, timeout=10
+    ).splitlines() == ["tools/lookup\tReturn the arguments"]
     assert run_search(root, "--tools", "--resources", "nested guide") == ["resources/foo/a/b/c"]
     assert run_search(root, ".*") == []
     assert run_search(root, "--", "--no-such-entry") == []

@@ -493,7 +493,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                 );
                 assert_eq!(
                     stdout(&mount.run("search", &["--tools", "do_stuff"])?)?,
-                    "tools/do_stuff\n"
+                    "tools/do_stuff\tReturn the arguments\n"
                 );
                 let failed = mount.run("tools/fail", &["{}"])?;
                 assert_eq!(failed.status.code(), Some(1));

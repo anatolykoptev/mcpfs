@@ -14,7 +14,7 @@ fn search_exits_cleanly_after_stdout_closes() {
         let path = std::env::temp_dir().join(format!("oxmcp-search-{}-{rows}.sh", process::id()));
         let mut script = BufWriter::new(File::create_new(&path).unwrap());
         for row in 0..rows {
-            writeln!(script, "#[\"tools/example-{row}\",\"example\"]").unwrap();
+            writeln!(script, "#[\"tools/example-{row}\",\"example\",\"\"]").unwrap();
         }
         script.into_inner().unwrap();
 
@@ -34,4 +34,32 @@ fn search_exits_cleanly_after_stdout_closes() {
             "{rows} rows: {output:?}"
         );
     }
+}
+
+#[test]
+fn search_matches_all_terms_and_prints_descriptions() {
+    let path = std::env::temp_dir().join(format!("oxmcp-search-terms-{}.sh", process::id()));
+    let mut script = BufWriter::new(File::create_new(&path).unwrap());
+    writeln!(
+        script,
+        "#[\"tools/lookup\",\"lookup the arguments\",\"Return the arguments\"]"
+    )
+    .unwrap();
+    writeln!(script, "#[\"tools/echo\",\"echo a value\",\"\"]").unwrap();
+    script.into_inner().unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_oxmcp-tool"))
+        .arg("search")
+        .arg(&path)
+        .arg("lookup")
+        .arg("arguments")
+        .output()
+        .unwrap();
+    fs::remove_file(path).unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::str::from_utf8(&output.stdout).unwrap(),
+        "tools/lookup\tReturn the arguments\n"
+    );
 }
