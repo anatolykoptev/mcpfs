@@ -11,10 +11,10 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rmcp::ClientHandler;
 use rmcp::model::{
-    CallToolRequest, CallToolRequestParams, CallToolResult, ClientJsonRpcMessage, ClientRequest,
-    ContentBlock, CustomRequest, DiscoverResult, ErrorData, GetExtensions, JsonRpcError,
-    ListResourcesRequest, ListToolsRequest, MetaObject, PaginatedRequestParams, ProtocolVersion,
-    ReadResourceRequest, ReadResourceRequestParams, ReadResourceResult, RequestId,
+    CallToolRequest, CallToolRequestParams, CallToolResult, ClientConfig, ClientJsonRpcMessage,
+    ClientRequest, ContentBlock, CustomRequest, DiscoverResult, ErrorData, GetExtensions,
+    JsonRpcError, ListResourcesRequest, ListToolsRequest, MetaObject, PaginatedRequestParams,
+    ProtocolVersion, ReadResourceRequest, ReadResourceRequestParams, ReadResourceResult, RequestId,
     ResourceContents, ResourceUpdatedNotificationParam, ServerJsonRpcMessage, ServerNotification,
     ServerResult, SubscribeRequestParams, SubscriptionFilter, UnsubscribeRequestParams,
 };
@@ -113,6 +113,13 @@ impl Transport<RoleClient> for AccountedStdio {
 }
 
 impl ClientHandler for Cache {
+    /// The version offered when a handshake falls back to `initialize`.
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
+        info.protocol_version = self.offered_version();
+        info
+    }
+
     async fn on_resource_updated(
         &self,
         update: ResourceUpdatedNotificationParam,
@@ -431,14 +438,47 @@ async fn connect_with_shutdown<T: Transport<RoleClient> + 'static>(
     allow_discover_retry: bool,
     shutdown: CancellationToken,
 ) -> Result<Session> {
+    let session = negotiate(transport, allow_discover_retry, shutdown).await?;
+    // The client takes the version the server answers when it supports that version, and
+    // refuses the server otherwise.
+    let answered = session
+        .peer()
+        .peer_info()
+        .map(|info| info.protocol_version.clone());
+    let Some(answered) =
+        answered.filter(|version| !ProtocolVersion::KNOWN_VERSIONS.contains(version))
+    else {
+        return Ok(session);
+    };
+    let supported: Vec<_> = ProtocolVersion::KNOWN_VERSIONS
+        .iter()
+        .map(ProtocolVersion::as_str)
+        .collect();
+    let refusal = format!(
+        "the server answered protocol version {}, which this client does not support (supported: {})",
+        answered.as_str(),
+        supported.join(", ")
+    );
+    if let Err(error) = session.cancel().await {
+        report(format_args!("closing a refused session: {error:#}"));
+    }
+    bail!(refusal)
+}
+
+async fn negotiate<T: Transport<RoleClient> + 'static>(
+    transport: T,
+    allow_discover_retry: bool,
+    shutdown: CancellationToken,
+) -> Result<Session> {
     let deadline = Instant::now() + TIMEOUT;
     let preferred_versions = vec![ProtocolVersion::V_2026_07_28];
     let mode = ClientLifecycleMode::Auto {
         preferred_versions: preferred_versions.clone(),
-        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+        legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
     };
     let (session, returned) = startup_attempt(
         transport,
+        Cache::default(),
         mode,
         deadline,
         allow_discover_retry.then_some(deadline),
@@ -452,6 +492,31 @@ async fn connect_with_shutdown<T: Transport<RoleClient> + 'static>(
     let Some((transport, replies)) = returned else {
         return Err(error);
     };
+    // A server that lists only older versions in its discover reply is spoken to with
+    // `initialize`, offering the newest of them that this client knows.
+    if let Some(ClientInitializeError::NoCompatibleProtocolVersion {
+        server_supported, ..
+    }) = error.downcast_ref::<ClientInitializeError>()
+        && let Some(offer) = ProtocolVersion::KNOWN_VERSIONS
+            .iter()
+            .rev()
+            .find(|version| version.has_initialize() && server_supported.contains(version))
+    {
+        let (session, returned) = startup_attempt(
+            transport,
+            Cache::offering(offer.clone()),
+            ClientLifecycleMode::Initialize,
+            deadline,
+            None,
+            None,
+            shutdown,
+        )
+        .await;
+        if let Some((transport, _)) = returned {
+            close_failed_startup(transport, deadline).await;
+        }
+        return session.context("initialize after discovery listed only older protocol versions");
+    }
     let rejection = error
         .downcast_ref::<ClientInitializeError>()
         .map(|error| match error {
@@ -463,8 +528,16 @@ async fn connect_with_shutdown<T: Transport<RoleClient> + 'static>(
         && let Some(Ok(discover)) = replies.late_discover
     {
         let mode = ClientLifecycleMode::Discover { preferred_versions };
-        let (session, returned) =
-            startup_attempt(transport, mode, deadline, None, Some(discover), shutdown).await;
+        let (session, returned) = startup_attempt(
+            transport,
+            Cache::default(),
+            mode,
+            deadline,
+            None,
+            Some(discover),
+            shutdown,
+        )
+        .await;
         if let Some((transport, _)) = returned {
             close_failed_startup(transport, deadline).await;
         }
@@ -492,6 +565,7 @@ async fn close_failed_startup(mut transport: impl Transport<RoleClient>, deadlin
 
 async fn startup_attempt<T: Transport<RoleClient> + 'static>(
     transport: T,
+    cache: Cache,
     mode: ClientLifecycleMode,
     deadline: Instant,
     hold_deadline: Option<Instant>,
@@ -511,7 +585,7 @@ async fn startup_attempt<T: Transport<RoleClient> + 'static>(
     };
     let session = match timeout_at(
         deadline,
-        serve_client_with_lifecycle_and_ct(Cache::default(), transport, mode, shutdown),
+        serve_client_with_lifecycle_and_ct(cache, transport, mode, shutdown),
     )
     .await
     {
@@ -1678,6 +1752,98 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn discovery_listing_only_older_versions_falls_back_to_initialize() {
+        let (client, mut server) = startup_pair();
+        let server = tokio::spawn(async move {
+            let discover = expect_request(&mut server, "server/discover").await;
+            let mut older = discover_reply();
+            older["result"]["supportedVersions"] = json!(["2025-06-18"]);
+            reply(&mut server, discover, older).await;
+            let init = expect_request(&mut server, "initialize").await;
+            reply(
+                &mut server,
+                init,
+                json!({"result": {
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                }}),
+            )
+            .await;
+            expect_request(&mut server, "notifications/initialized").await;
+            expect_disconnect(&mut server).await;
+        });
+        let service = connect_with_lifecycle(client, true).await.unwrap();
+        assert_eq!(
+            service.peer().peer_info().unwrap().protocol_version,
+            ProtocolVersion::V_2025_06_18
+        );
+        service.cancel().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_initialize_fallback_offers_the_newest_shared_version() {
+        let (client, mut server) = startup_pair();
+        let server = tokio::spawn(async move {
+            let discover = expect_request(&mut server, "server/discover").await;
+            let mut listed = discover_reply();
+            listed["result"]["supportedVersions"] = json!(["2025-06-18", "2026-06-01"]);
+            reply(&mut server, discover, listed).await;
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            let init: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(init["method"], "initialize");
+            assert_eq!(init["params"]["protocolVersion"], "2025-06-18");
+            reply(
+                &mut server,
+                init["id"].clone(),
+                json!({"result": {
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                }}),
+            )
+            .await;
+            expect_request(&mut server, "notifications/initialized").await;
+            expect_disconnect(&mut server).await;
+        });
+        let service = connect_with_lifecycle(client, true).await.unwrap();
+        assert_eq!(
+            service.peer().peer_info().unwrap().protocol_version,
+            ProtocolVersion::V_2025_06_18
+        );
+        service.cancel().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answered_version_the_client_does_not_know_is_refused() {
+        let (client, mut server) = startup_pair();
+        let server = tokio::spawn(async move {
+            let discover = expect_request(&mut server, "server/discover").await;
+            reply(&mut server, discover, rpc_error(-32601, "use initialize")).await;
+            let init = expect_request(&mut server, "initialize").await;
+            reply(
+                &mut server,
+                init,
+                json!({"result": {
+                    "protocolVersion": "2030-01-01", "capabilities": {},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                }}),
+            )
+            .await;
+            expect_request(&mut server, "notifications/initialized").await;
+            expect_disconnect(&mut server).await;
+        });
+        let error = connect_with_lifecycle(client, true).await.err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "the server answered protocol version 2030-01-01, which this client does not support \
+             (supported: 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25, 2026-07-28)"
+        );
+        server.await.unwrap();
+    }
+
     async fn assert_startup_error(client: impl Transport<RoleClient> + 'static, expected: &str) {
         let error = connect_with_lifecycle(client, true).await.unwrap_err();
         let diagnostic = format!("{error:#}");
@@ -2034,6 +2200,39 @@ if mode >= 3:
         );
         vfs.release(ino, fh);
         sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_answering_an_older_protocol_version_is_mounted() {
+        for ceiling in ["2025-11-25", "2025-06-18"] {
+            let (_server, _lines, uri) = http_fixture(&[
+                "--discover-supports",
+                ceiling,
+                "--protocol-ceiling",
+                ceiling,
+            ])
+            .await;
+            let service = connect(&uri, &[], None, &[]).await.unwrap();
+            let info = service.peer().peer_info().unwrap();
+            assert_eq!(info.protocol_version.as_str(), ceiling);
+            service.cancel().await.unwrap();
+        }
+        for ceiling in ["2025-11-25", "2025-06-18"] {
+            let mut command = server_command("--modern");
+            command.extend(
+                [
+                    "--discover-supports",
+                    ceiling,
+                    "--protocol-ceiling",
+                    ceiling,
+                ]
+                .map(Into::into),
+            );
+            let service = connect("stdio://", &command, None, &[]).await.unwrap();
+            let info = service.peer().peer_info().unwrap();
+            assert_eq!(info.protocol_version.as_str(), ceiling);
+            service.cancel().await.unwrap();
+        }
     }
 
     #[test]
