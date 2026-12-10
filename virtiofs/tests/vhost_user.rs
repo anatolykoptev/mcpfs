@@ -506,7 +506,15 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
     let listing = guest.read(Opcode::Readdir, ROOT, fh, 0, 4096)?;
     assert_eq!(
         names(&listing)?,
-        [".", "..", "resources", "search", "skills", "tools"]
+        [
+            ".",
+            "..",
+            "resources",
+            "search",
+            "skills",
+            "status",
+            "tools"
+        ]
     );
     guest.release(Opcode::Releasedir, ROOT, fh)?;
 

@@ -387,11 +387,6 @@ pub(crate) async fn connect(
         return connect_with_lifecycle(transport, true).await;
     }
     ensure!(command.is_empty(), "-- PROGRAM is only valid for stdio://");
-    let endpoint = url::Url::parse(uri).context("invalid server URI")?;
-    ensure!(
-        matches!(endpoint.scheme(), "http" | "https"),
-        "expected an http(s) endpoint or stdio://"
-    );
     let mut config = StreamableHttpClientTransportConfig::with_uri(uri.to_owned())
         // A legacy discovery rejection may carry a JSON-RPC error even without
         // a JSON content type. Allow the same bounded body as for a JSON reply.
@@ -2693,10 +2688,10 @@ if mode >= 3:
 
     #[test]
     fn rejects_legacy_sse_schemes() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
         for scheme in ["sse+http", "sse+https"] {
             let uri = format!("{scheme}://127.0.0.1:0/sse");
-            let error = rt.block_on(connect(&uri, &[], None, &[])).unwrap_err();
+            let args = ["/mount", "--server", "legacy", uri.as_str()].map(OsString::from);
+            let error = crate::parse_mount(&args).err().unwrap();
             assert_eq!(
                 error.to_string(),
                 "expected an http(s) endpoint or stdio://"

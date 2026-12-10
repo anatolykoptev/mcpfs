@@ -329,3 +329,20 @@ fn parent_shortening_accounts_for_accumulated_case_escapes() {
     );
     at(&tree, path);
 }
+
+#[test]
+fn the_status_file_gets_no_scoped_search() {
+    let form = ToolForm::Executable(Arc::from(vec![0; 1024]));
+    let names = ["alpha", "beta"];
+    let built: Vec<_> = names
+        .into_iter()
+        .zip(paths(&names, &form))
+        .map(|(name, path)| (name.into(), Tree::build(path).unwrap()))
+        .collect();
+    let mut tree = Tree::merge(built).unwrap();
+    tree.add_status().unwrap();
+    tree.finish(&form).unwrap();
+    let status = tree.node(at(&tree, "status")).unwrap();
+    assert!(status.children.is_empty());
+    assert!(tree.child(tree.node(ROOT).unwrap(), "search.exe").is_some());
+}

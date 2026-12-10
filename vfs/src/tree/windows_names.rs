@@ -164,7 +164,7 @@ pub(super) fn servers<'a>(
             let label = component(name, MAX_SERVER);
             let directory = if NAMESPACES
                 .iter()
-                .chain(&["search.exe"])
+                .chain(&["search.exe", "status"])
                 .any(|fixed| fixed.eq_ignore_ascii_case(&label))
             {
                 format!("~server-{label}")

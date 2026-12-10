@@ -31,11 +31,11 @@ In the single-server form with no option, `OXMCP_BEARER_TOKEN` is the token. `MC
 
 Prefer the file or the command. An environment variable is inherited by child processes and readable through `/proc/PID/environ`. OxMCP removes `OXMCP_BEARER_TOKEN` and `MCPFS_BEARER_TOKEN` from its own environment at startup, so nothing it starts afterwards inherits them.
 
-OxMCP refuses to send a token over plain `http://` unless the host is loopback, and refuses a token together with credentials embedded in the server URL. Both checks run before any connection. Use `https://` for every other server.
+OxMCP refuses to send a token over plain `http://` unless the host is loopback, and refuses a token together with credentials embedded in the server URL. Both checks run before any connection; a refused server is listed as failed in `status` and is never dialled. Use `https://` for every other server.
 
 ### Token file
 
-`--bearer-token-file PATH` must name a regular file owned by the running user with no group or world access (for example mode `0600` or `0400`) and at most 16 KiB. It holds one non-empty line of printable ASCII, with an optional trailing newline. The mount checks the file at startup and fails with an error that names the path, never the contents. The checks run on the opened file, so replacing the path after the check cannot swap in another file; the file's contents are read again on every request.
+`--bearer-token-file PATH` must name a regular file owned by the running user with no group or world access (for example mode `0600` or `0400`) and at most 16 KiB. It holds one non-empty line of printable ASCII, with an optional trailing newline. The mount checks the file at startup. If it is unusable, that server never connects and is listed as failed in the `status` file with an error that names the path, never the contents. The checks run on the opened file, so replacing the path after the check cannot swap in another file; the file's contents are read again on every request.
 
 ### Bearer token command
 

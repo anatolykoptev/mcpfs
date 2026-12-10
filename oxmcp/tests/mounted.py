@@ -63,7 +63,7 @@ def check_search(root, request_log):
 
 
 def check(root, call_log, request_log):
-    assert sorted(p.name for p in root.iterdir()) == ["resources", "search", "skills", "tools"]
+    assert sorted(p.name for p in root.iterdir()) == ["resources", "search", "skills", "status", "tools"]
     assert root.stat().st_nlink == 5
     assert (root / "tools").stat().st_nlink == 2
     check_search(root, request_log)
@@ -331,6 +331,7 @@ def check_merged_catalog(root):
         "resources",
         "skills",
         "search",
+        "status",
     }
     assert set(run_search(root, "--tools", "do_stuff")) == {
         "tools/alpha:do_stuff",
@@ -432,10 +433,10 @@ def main():
             assert os.listdir(root / "resources/wide/fixture") == wide_names
             check(root, call_log, request_log)
         with mounted(Path(tmp) / "tools-only", server_args=("--tools-only",)) as root:
-            assert {p.name for p in root.iterdir()} == {"search", "tools"}
+            assert {p.name for p in root.iterdir()} == {"search", "status", "tools"}
             assert not (root / "resources").exists() and not (root / "skills").exists()
         with mounted(Path(tmp) / "empty", server_args=("--empty-lists",)) as root:
-            assert {p.name for p in root.iterdir()} == {"search"}
+            assert {p.name for p in root.iterdir()} == {"search", "status"}
             assert run_search(root, "lookup") == []
         with mounted(Path(tmp) / "filtered", ("--deny-tool", "do_stuff")) as root:
             assert not (root / "tools/do_stuff").exists()
