@@ -56,6 +56,16 @@ oxmcp mount ~/mcp --server docs https://developers.openai.com/mcp --server local
 - Keep `oxmcp-tool` next to `oxmcp`. The tool scripts call `oxmcp-tool` by its absolute path, so leave both files in place while a mount is active.
 - The mountpoint is an empty directory owned by the current user, or a new directory inside an existing one. oxmcp creates a missing directory and removes it after unmounting if it is still the same directory. If opening the newly created directory fails, it is left in place. A symbolic link is rejected. oxmcp checks the directory's device and inode right before mounting, mounts with `nofollow` and verifies that the volume covers the checked directory.
 - The mount is read-only and runs in the foreground. Ctrl+C, SIGTERM, SIGHUP, `oxmcp unmount PID` or `umount MOUNTPOINT` stops it. When the volume is ready, oxmcp writes `Mounted PATH (PID N)` to stderr. If the volume is unmounted from outside, oxmcp notices and exits.
+- A server that fails to start leaves the mount up with an empty directory, and `status` at the root says why; see [Linux](linux.md#mount-multiple-servers). A command-line mistake still exits with a nonzero status. To start the mount at login and restart it after such an exit, use a LaunchAgent with `KeepAlive` set to `SuccessfulExit` false, a `ThrottleInterval` of 10 and a `StandardErrorPath`:
+
+  ```xml
+  <key>KeepAlive</key>
+  <dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardErrorPath</key>
+  <string>/tmp/oxmcp.log</string>
+  ```
 - Arguments after the mountpoint are the same as on Linux and are parsed by the shared `parse_mount`; see [Linux](linux.md#mount-multiple-servers) for their placement.
 - A `--bearer-token-command` program runs in its own process group, which the mount stops on exit, timeout or cancellation. Its rules are in [Security](security.md#bearer-token-command).
 - A `--policy-command` program runs in its own process group. Closing the tool handle while it runs stops that group. Its rules are in [Security](security.md#tool-call-policy).

@@ -298,7 +298,10 @@ fn check_console_output(root: &Path, work: &Path) -> Result<()> {
 }
 
 fn check_files(root: &Path, work: &Path) -> Result<()> {
-    assert_eq!(list(root)?, ["resources", "search.exe", "skills", "tools"]);
+    assert_eq!(
+        list(root)?,
+        ["resources", "search.exe", "skills", "status", "tools"]
+    );
     assert_eq!(
         list(&root.join("tools"))?,
         [

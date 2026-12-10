@@ -29,6 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::cache::{Cache, FetchTime};
@@ -349,7 +350,6 @@ impl Handles {
 struct Backend {
     client: mcp::Client,
     cache: Cache,
-    request_timeout: Duration,
 }
 
 struct InvalidateAfterTool<'a>(&'a Cache);
@@ -363,7 +363,9 @@ impl Drop for InvalidateAfterTool<'_> {
 /// A frozen MCP namespace with live clients, cached resource reads and open handles.
 pub struct Vfs {
     view: Arc<View>,
-    backends: Vec<Backend>,
+    backends: Vec<Option<Backend>>,
+    request_timeouts: Vec<Duration>,
+    status: Vec<session::ServerStatus>,
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
     policy: Option<policy::CommandPolicy>,
@@ -423,7 +425,7 @@ impl Vfs {
             .map(|server| server.request_timeout(options.request_timeout))
             .collect();
         let policy = session::command_policy(&servers);
-        let Some((tree, sessions)) =
+        let Some((tree, sessions, status)) =
             session::start_servers(servers, options.naming, options.tools, stop).await?
         else {
             return Ok(None);
@@ -431,16 +433,18 @@ impl Vfs {
         let backends = sessions
             .0
             .iter()
-            .zip(timeouts)
-            .map(|(service, request_timeout)| Backend {
-                client: service.peer().clone(),
-                cache: service.service().clone(),
-                request_timeout,
+            .map(|service| {
+                service.as_ref().map(|service| Backend {
+                    client: service.peer().clone(),
+                    cache: service.service().clone(),
+                })
             })
             .collect();
         let vfs = Self {
             view: Arc::new(View::new(tree)),
             backends,
+            request_timeouts: timeouts,
+            status,
             handles: Mutex::default(),
             open_budget,
             policy,
@@ -448,6 +452,12 @@ impl Vfs {
             mounted: SystemTime::now(),
         };
         Ok(Some((Arc::new(vfs), sessions)))
+    }
+
+    fn backend(&self, server: usize) -> &Backend {
+        self.backends[server]
+            .as_ref()
+            .expect("a failed server projects no tool or resource")
     }
 
     /// The catalog as of now. An adapter takes it once per kernel request.
@@ -463,8 +473,8 @@ impl Vfs {
         ino: u64,
     ) -> Result<Option<Duration>, FsError> {
         let node = view.node(ino)?;
-        Ok(matches!(node.entry.kind, Kind::Resource(_))
-            .then(|| self.backends[node.server].request_timeout))
+        Ok(matches!(node.entry.kind, Kind::Resource(_) | Kind::Status)
+            .then(|| self.request_timeouts[node.server]))
     }
 
     pub fn lookup(&self, view: &View, parent: u64, name: &OsStr) -> Result<Attr, FsError> {
@@ -487,7 +497,7 @@ impl Vfs {
             Kind::Directory => (0o500, 0, self.mounted),
             Kind::Tool(tool) => (0o500, tool.executable.image.len() as u64, self.mounted),
             Kind::Search(executable) => (0o500, executable.image.len() as u64, self.mounted),
-            Kind::Resource(_) => {
+            Kind::Resource(_) | Kind::Status => {
                 let handles = self.handles.lock().unwrap();
                 let (size, modified) = fh
                     .and_then(|id| handles.open.get(&id))
@@ -499,7 +509,13 @@ impl Vfs {
                             .get(&ino)
                             .map(|entry| (entry.size, entry.modified))
                     })
-                    .unwrap_or((node.entry.size, self.mounted));
+                    .unwrap_or_else(|| {
+                        let size = match node.entry.kind {
+                            Kind::Status => session::render_status(&self.status).len() as u64,
+                            _ => node.entry.size,
+                        };
+                        (size, self.mounted)
+                    });
                 (0o400, size, modified)
             }
         };
@@ -534,11 +550,23 @@ impl Vfs {
             Kind::Directory => unreachable!(),
             Kind::Tool(tool) => (tool.executable.image.clone(), None),
             Kind::Search(executable) => (executable.image.clone(), None),
+            Kind::Status => {
+                let bytes = session::render_status(&self.status);
+                let digest = Sha256::digest(&bytes).into();
+                (
+                    bytes.into(),
+                    Some((Some("text/plain".into()), digest, FetchTime::now())),
+                )
+            }
             Kind::Resource(resource) => {
-                let backend = &self.backends[node.server];
+                let backend = self.backend(node.server);
                 let data = backend
                     .cache
-                    .read(&backend.client, resource, backend.request_timeout)
+                    .read(
+                        &backend.client,
+                        resource,
+                        self.request_timeouts[node.server],
+                    )
                     .await
                     .map_err(|e| {
                         report(format_args!("resources/read: {e:#}"));
@@ -804,7 +832,7 @@ impl Vfs {
         let Kind::Tool(tool) = &node.entry.kind else {
             return Err(FsError::NotTool);
         };
-        let backend = &self.backends[node.server];
+        let backend = self.backend(node.server);
         if let Some(policy) = &self.policy {
             let closed = async {
                 if let Some(cancelled) = &mut cancelled {
@@ -831,7 +859,7 @@ impl Vfs {
             &backend.client,
             &tool.name,
             arguments,
-            backend.request_timeout,
+            self.request_timeouts[node.server],
             cancelled,
             reservation,
             writer,
@@ -972,6 +1000,102 @@ mod tests {
         assert!(
             !script.contains("rpc_error"),
             "search index lists an excluded tool"
+        );
+        sessions.shutdown().await.unwrap();
+    }
+
+    fn two_servers_args(down_first: bool) -> Vec<std::ffi::OsString> {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let good: Vec<std::ffi::OsString> =
+            ["--server", "good", "stdio://", "--command", "python3"]
+                .iter()
+                .map(Into::into)
+                .chain([fixture.into_os_string(), "--modern".into()])
+                .collect();
+        let down: Vec<std::ffi::OsString> = [
+            "--server",
+            "down",
+            "stdio://",
+            "--command",
+            "/nonexistent/oxmcp-test-server",
+        ]
+        .iter()
+        .map(Into::into)
+        .collect();
+        let mut args = vec!["/mount".into()];
+        let (first, second) = if down_first {
+            (down, good)
+        } else {
+            (good, down)
+        };
+        args.extend(first);
+        args.extend(second);
+        args
+    }
+
+    fn listing(view: &View, dir: u64) -> Vec<String> {
+        view.readdir(dir, 0)
+            .unwrap()
+            .map(|entry| entry.name.to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_failed_server_leaves_the_others_mounted() {
+        for down_first in [false, true] {
+            let (_, servers, _) = parse_mount(&two_servers_args(down_first)).unwrap();
+            let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
+                .await
+                .expect("a failed server must not fail the mount");
+            let view = vfs.view();
+            let good = vfs.lookup(&view, ROOT, OsStr::new("good")).unwrap().ino;
+            let tools = vfs.lookup(&view, good, OsStr::new("tools")).unwrap().ino;
+            let tool = vfs
+                .lookup(&view, tools, OsStr::new("do_stuff"))
+                .unwrap()
+                .ino;
+            let opened = vfs.open(&view, tool).await.unwrap();
+            let output = vfs
+                .invoke(&view, tool, opened.fh, Map::new())
+                .await
+                .unwrap();
+            assert_ne!(output.status, ToolStatus::Error);
+            let down = vfs.lookup(&view, ROOT, OsStr::new("down")).unwrap().ino;
+            assert_eq!(listing(&view, down), [".", ".."]);
+            let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
+            let text = String::from_utf8(read_all(&vfs, status).await).unwrap();
+            let mut lines: Vec<Vec<&str>> =
+                text.lines().map(|l| l.splitn(4, '\t').collect()).collect();
+            lines.sort();
+            assert_eq!(lines.len(), 2, "{text}");
+            assert_eq!(lines[0][..2], ["down", "failed"], "{text}");
+            assert!(lines[0][3].starts_with("connecting to down: "), "{text}");
+            assert_eq!(lines[1][..2], ["good", "ready"], "{text}");
+            assert_eq!(lines[1][3], "", "{text}");
+            sessions.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_failed_server_still_mounts_with_a_status_file() {
+        let args: Vec<std::ffi::OsString> =
+            ["stdio://", "/mount", "--", "/nonexistent/oxmcp-test-server"]
+                .map(Into::into)
+                .into();
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
+            .await
+            .expect("a failed server must not fail the mount");
+        let view = vfs.view();
+        assert_eq!(listing(&view, ROOT), [".", "..", "search", "status"]);
+        let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
+        let text = String::from_utf8(read_all(&vfs, status).await).unwrap();
+        let fields: Vec<_> = text.trim_end().splitn(4, '\t').collect();
+        assert_eq!(fields[..2], ["-", "failed"], "{text}");
+        assert!(
+            fields[3].starts_with("connecting to MCP server: "),
+            "{text}"
         );
         sessions.shutdown().await.unwrap();
     }

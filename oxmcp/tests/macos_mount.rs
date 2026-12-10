@@ -448,7 +448,7 @@ fn mounted_filesystem_and_shutdown() -> Result<()> {
                 let listing = run_command(Command::new("/bin/ls").args(["-1"]).arg(&mount.root))?;
                 assert_eq!(
                     stdout(&listing)?.lines().collect::<Vec<_>>(),
-                    ["resources", "search", "skills", "tools"]
+                    ["resources", "search", "skills", "status", "tools"]
                 );
                 let wide = run_command(
                     Command::new("/bin/ls")

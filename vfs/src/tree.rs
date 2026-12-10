@@ -71,6 +71,7 @@ pub(crate) enum Kind {
     Resource(Resource),
     Tool(Tool),
     Search(Executable),
+    Status,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -118,6 +119,7 @@ impl Entry {
             }
             Kind::Tool(tool) => tool.name.capacity() + tool.executable.bytes(),
             Kind::Search(executable) => executable.bytes(),
+            Kind::Status => 0,
         };
         identity
             + self
@@ -650,7 +652,10 @@ impl Tree {
             ensure!(!name.is_empty(), "server name cannot be empty");
             let (label, directory) = published.get(server).cloned().unwrap_or_else(|| {
                 let label = component(&name);
-                let directory = if NAMESPACES.contains(&name.as_str()) || name == "search" {
+                let directory = if NAMESPACES.contains(&name.as_str())
+                    || name == "search"
+                    || name == "status"
+                {
                     format!("~server-{name}")
                 } else {
                     label.clone()
@@ -752,7 +757,7 @@ impl Tree {
         Ok(tree)
     }
 
-    fn empty(bytes: CatalogBudget, naming: NamingPolicy) -> Result<Self> {
+    pub(crate) fn empty(bytes: CatalogBudget, naming: NamingPolicy) -> Result<Self> {
         bytes.charge(size_of::<Node>())?;
         Ok(Self {
             nodes: vec![Node {
@@ -1013,6 +1018,20 @@ impl Tree {
 
     pub(crate) fn is_windows_skill_file(&self, ino: u64) -> bool {
         self.windows_skill_files.contains(&ino)
+    }
+
+    /// Add the root `status` file. Its bytes are rendered when it is opened.
+    pub(crate) fn add_status(&mut self) -> Result<u64> {
+        let ino = self.add_node(
+            ROOT,
+            "status".into(),
+            Entry {
+                kind: Kind::Status,
+                ..Entry::default()
+            },
+        )?;
+        self.nodes[0].sort_children();
+        Ok(ino)
     }
 
     fn add_search(&mut self, executable: &Path, interpreter: &Path) -> Result<()> {

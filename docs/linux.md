@@ -70,7 +70,24 @@ Put `--request-timeout SECONDS` directly after `mount` in either form, after the
 
 Repeat `--server NAME URI` to add a server. Put its `--resource URI`, its [token option](security.md#bearer-tokens), its [tool filters](security.md#tool-filters) and its `--request-timeout SECONDS` before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`.
 
-The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
+The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `status`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
+
+A server that fails to start (a missing program, a refused connection, a failed handshake or discovery, an unusable token) does not stop the mount. Its directory is empty and the other servers work. `search`, `status`, `tools`, `resources` and `skills` are reserved at the root. Read `status` to see why: one line per server, `name`, `state` (`ready` or `failed`), the time of the state in UTC and the error, separated by tabs. A single unnamed server is listed as `-`. A mistake in the command line, such as a missing name or an unsupported URI scheme, still stops `oxmcp mount` with a nonzero exit.
+
+To run the mount as a service, restart it only on failure, with a pause between tries:
+
+```ini
+[Unit]
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+ExecStart=oxmcp mount ...
+Restart=on-failure
+RestartSec=10
+```
+
+A mistake in the command line then stops after five tries.
 
 ## Serve a virtio-fs share
 
@@ -117,11 +134,12 @@ tools/do_stuff
 - **Skills** use the [MCP Skills extension](https://skills.extensions.modelcontextprotocol.io/). The driver follows paginated manifests, verifies advertised SHA-256 digests and sizes on open, and enumerates dynamic skills through `resources/directory/read` where available. Listed `skill://` resources are also visible under `skills/`. An extension-declared skill with another URI scheme lives at `skills/~scheme/<scheme>/…`. All skill files are ordinary, non-executable data.
 - **Tools** are executable Bash scripts. Open one as text to read its name, description, and schemas in comments above the executable logic. Pass `--help` to print that information. Invocations write their result to stdout. A tool error or protocol error writes its result to stderr instead and exits with status 1, so stdout stays empty. Invalid input also yields a nonzero exit. In a Bash pipeline such as `tools/list_items | jq`, `set -o pipefail` keeps the tool's failure in the pipeline's exit status.
 - **Names** preserve URI scheme, authority, and slash-separated path. Unsafe bytes, a literal percent or tilde, and dot segments use uppercase percent encoding. Empty components use `~empty`. Non-hierarchical URIs use `~opaque`. Query strings and fragments stay on the final component after `~suffix`. If a resource is also a parent (e.g. `foo://a/b` and `foo://a/b/c`), its own bytes live at `resources/foo/a/b/~value`. Overlong components and paths use SHA-256 names. The original URI and tool name are available as xattrs.
+- **`status`** is a text file at the root that lists each server and why it failed, if it did. See [Mount multiple servers](#mount-multiple-servers).
 - **Discovery** runs once per server and follows pagination. Each of `resources/`, `skills/`, and `tools/` appears when it contains an entry. Remount to refresh names. Repeat `--resource URI` for concrete template instances. Prompts, sampling, interactive elicitation, and interactive OAuth flows have no filesystem mapping.
 
 Discovery reserves space for up to 262,144 projected nodes across all servers in the mount. Each path reserves space for its parent directories and any merged view, so shared prefixes can make the estimate larger than the final inode count. If the catalog exceeds the limit, the mount fails during discovery.
 
-All servers in a mount share a 64 MiB catalog budget. Discovery estimates the size of decoded entries and pagination cursors, and counts filesystem entries, generated tool scripts, and the search index against the same budget. If the catalog exceeds the budget, the mount fails to start. Total process memory can be higher while responses are in flight or temporary data is being built.
+All servers in a mount share a 64 MiB catalog budget. Discovery estimates the size of decoded entries and pagination cursors, and counts filesystem entries, generated tool scripts, and the search index against the same budget. If a server's catalog exceeds the budget, that server fails to start and is listed as failed in `status`. Total process memory can be higher while responses are in flight or temporary data is being built.
 
 ### Search the catalog
 

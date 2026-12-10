@@ -75,7 +75,7 @@ impl View {
             Kind::Tool(_) => InodeKind::Tool,
             Kind::Search(_) => InodeKind::Search,
             Kind::Resource(_) if self.tree.is_windows_skill_file(ino) => InodeKind::SkillFile,
-            Kind::Resource(_) => InodeKind::Resource,
+            Kind::Resource(_) | Kind::Status => InodeKind::Resource,
         })
     }
 }
