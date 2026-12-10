@@ -2,7 +2,7 @@
 
 | Document | Description |
 |---|---|
-| [README](../README.md) | What OxMCP is, install, quick start, mount options |
+| [README](../README.md) | What OxMCP is, a 20-second demo, install, quick start, mount options, security model, roadmap |
 | [CLAUDE](../CLAUDE.md) | Pointer to the rules for coding agents and to this index |
 | [AGENTS](../AGENTS.md) | Rules for coding agents: commands, layout, code, tests, pull requests |
 | [CONTRIBUTING](../CONTRIBUTING.md) | How to report issues, test and submit a change |
