@@ -149,7 +149,7 @@ All servers in a mount share a 64 MiB catalog budget. Discovery estimates the si
 /tmp/mcp/search --resources --skills 'reference'
 ```
 
-`search` matches a case-insensitive literal substring against names and advertised descriptions. It prints one path relative to the mount root per match. Scope flags can be combined, and the default searches all three namespaces. On a multi-server mount it prints paths from the merged views. Skills resolve to their `SKILL.md` files. Search reads the catalog snapshot locally, so it can run without making an MCP request. An empty result succeeds with no output.
+`search` requires every term to be a case-insensitive literal substring of names and advertised descriptions. It prints one line per match, best matches first, as `path<TAB>description`. With no term it lists every entry in scope. Scope flags can be combined, and the default searches all three namespaces. On a multi-server mount it prints paths from the merged views. Skills resolve to their `SKILL.md` files. Search reads the catalog snapshot locally, so it can run without making an MCP request. An empty result succeeds with no output. `cut -f1` gives paths only.
 
 ### Tool arguments
 

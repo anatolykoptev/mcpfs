@@ -267,7 +267,10 @@ fn check_shells(root: &Path) -> Result<()> {
         powershell(root, r#".\search.exe --tools 'bad/tool'"#)?,
         bash(root, "./search.exe --tools 'bad/tool'")?,
     ] {
-        assert_eq!(stdout(&output)?.trim(), "tools/bad%2Ftool.exe");
+        assert_eq!(
+            stdout(&output)?.trim(),
+            "tools/bad%2Ftool.exe\tReturn the arguments"
+        );
     }
     Ok(())
 }

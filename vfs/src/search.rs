@@ -11,14 +11,29 @@ use serde_json::Value;
 use crate::catalog_budget::CatalogBudget;
 use crate::tree::{DESCRIPTION, Entry, FRONTMATTER, NAME, NAMESPACES, ROOT, Tree, URI};
 
-const USAGE: &str = "Usage: search [--tools] [--resources] [--skills] [--] QUERY\n\
-Search names and descriptions for a case-insensitive literal substring.\n\
-Print matching paths relative to the mount root.";
+const USAGE: &str = "Usage: search [--tools] [--resources] [--skills] [--] [TERM...]\n\
+Search names and descriptions; every term must match.\n\
+Print matches relative to the mount root, best first, as path<TAB>description.";
 
 const ROW: &str = "#[";
+const SUMMARY_CHARS: usize = 120;
+const LEAF_SCORE: u32 = 3;
+const TERM_SCORE: u32 = 1;
 
 fn attr<'a>(entry: &'a Entry, name: &str) -> Option<&'a str> {
     std::str::from_utf8(entry.attrs.get(name)?).ok()
+}
+
+fn one_line(description: &str) -> String {
+    description
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(SUMMARY_CHARS)
+        .collect()
 }
 
 fn searchable(
@@ -26,7 +41,7 @@ fn searchable(
     namespace: &str,
     entry: &Entry,
     budget: &CatalogBudget,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, String)>> {
     let uri = attr(entry, URI);
     let mut name = attr(entry, NAME);
     let mut description = attr(entry, DESCRIPTION);
@@ -66,8 +81,10 @@ fn searchable(
     }
     let extra =
         [name, resource_uri, description].map(|text| text.filter(|text| *text != displayed));
+    let summary = description.map(one_line).unwrap_or_default();
     // Bound the temporary lowercase strings as well as the serialized index.
-    let source_bytes = displayed.len() + extra.iter().flatten().map(|v| v.len()).sum::<usize>();
+    let source_bytes =
+        displayed.len() + extra.iter().flatten().map(|v| v.len()).sum::<usize>() + summary.len();
     ensure!(
         source_bytes <= budget.remaining(),
         "catalog exceeds mount byte limit"
@@ -77,7 +94,7 @@ fn searchable(
         searchable.push('\0');
         searchable.push_str(&value.to_lowercase());
     }
-    Ok(Some(searchable))
+    Ok(Some((searchable, summary)))
 }
 
 fn visit(
@@ -85,7 +102,7 @@ fn visit(
     root: u64,
     prefix: &str,
     budget: &CatalogBudget,
-    mut row: impl FnMut(&str, &str, &str) -> Result<()>,
+    mut row: impl FnMut(&str, &str, &str, &str) -> Result<()>,
 ) -> Result<()> {
     let root = tree.node(root).context("missing search root")?;
     for namespace in NAMESPACES {
@@ -104,8 +121,9 @@ fn visit(
             path.truncate(*prefix);
             path.push('/');
             path.push_str(name);
-            if let Some(searchable) = searchable(&path, namespace, &node.entry, budget)? {
-                row(namespace, &path, &searchable)?;
+            if let Some((searchable, summary)) = searchable(&path, namespace, &node.entry, budget)?
+            {
+                row(namespace, &path, &searchable, &summary)?;
             }
             if !node.children.is_empty() {
                 stack.push((path.len(), node.children.iter()));
@@ -121,30 +139,31 @@ pub(crate) fn descriptor(
     prefix: &str,
     budget: &CatalogBudget,
 ) -> Result<Vec<u8>> {
-    #[derive(serde::Serialize)]
-    struct Row<'a> {
-        namespace: &'a str,
-        path: &'a str,
-        searchable: &'a str,
-    }
     budget.write_bytes(|out| {
         out.write_all(br#"{"version":1,"kind":"search","command":"search.exe","index":["#)?;
         let mut first = true;
-        visit(tree, root, prefix, budget, |namespace, path, searchable| {
-            if !first {
-                out.write_all(b",")?;
-            }
-            first = false;
-            serde_json::to_writer(
-                &mut *out,
-                &Row {
-                    namespace,
-                    path,
-                    searchable,
-                },
-            )?;
-            Ok(())
-        })?;
+        visit(
+            tree,
+            root,
+            prefix,
+            budget,
+            |namespace, path, searchable, summary| {
+                if !first {
+                    out.write_all(b",")?;
+                }
+                first = false;
+                serde_json::to_writer(
+                    &mut *out,
+                    &crate::SearchRow {
+                        namespace: namespace.to_owned(),
+                        path: path.to_owned(),
+                        searchable: searchable.to_owned(),
+                        summary: summary.to_owned(),
+                    },
+                )?;
+                Ok(())
+            },
+        )?;
         out.write_all(b"]}")?;
         Ok(())
     })
@@ -170,9 +189,9 @@ pub(crate) fn script(
     header.extend_from_slice(b" search \"$0\" \"$@\"\n\n# Catalog snapshot\n");
     budget.write_bytes(|out| {
         out.write_all(&header)?;
-        visit(tree, ROOT, "", budget, |_, path, searchable| {
+        visit(tree, ROOT, "", budget, |_, path, searchable, summary| {
             out.write_all(b"#")?;
-            serde_json::to_writer(&mut *out, &(path, searchable))?;
+            serde_json::to_writer(&mut *out, &(path, searchable, summary))?;
             out.write_all(b"\n")?;
             Ok(())
         })
@@ -194,10 +213,10 @@ fn stdout_open(result: io::Result<()>) -> io::Result<bool> {
 fn run_with(
     args: &[OsString],
     mut out: impl Write,
-    search: impl FnOnce(&[bool; NAMESPACES.len()], &str, &mut dyn Write) -> Result<bool>,
+    search: impl FnOnce(&[bool; NAMESPACES.len()], &[String], &mut dyn Write) -> Result<bool>,
 ) -> Result<bool> {
     let mut scopes = [false; NAMESPACES.len()];
-    let mut query = None;
+    let mut terms = Vec::new();
     let mut options = true;
     for arg in args {
         let arg = arg.to_str().context("search arguments must be UTF-8")?;
@@ -224,16 +243,12 @@ fn run_with(
                 bail!("unknown search option {arg}\n{USAGE}");
             }
         }
-        ensure!(query.replace(arg).is_none(), "{USAGE}");
+        terms.extend(arg.split_whitespace().map(str::to_lowercase));
     }
-    let query = query
-        .filter(|query| !query.is_empty())
-        .context(USAGE)?
-        .to_lowercase();
     if !scopes.contains(&true) {
         scopes.fill(true);
     }
-    if search(&scopes, &query, &mut out)? {
+    if search(&scopes, &terms, &mut out)? {
         stdout_open(out.flush())?;
     }
     Ok(true)
@@ -243,52 +258,116 @@ fn matches(
     namespace: &str,
     searchable: &str,
     scopes: &[bool; NAMESPACES.len()],
-    query: &str,
+    terms: &[String],
 ) -> bool {
     NAMESPACES
         .iter()
         .zip(scopes)
         .any(|(name, enabled)| *name == namespace && *enabled)
-        && searchable.contains(query)
+        && terms.iter().all(|term| searchable.contains(term.as_str()))
+}
+
+fn score(searchable: &str, terms: &[String]) -> u32 {
+    let leaf = searchable.split('\0').next().unwrap_or_default();
+    terms
+        .iter()
+        .map(|term| {
+            if leaf.contains(term.as_str()) {
+                LEAF_SCORE
+            } else {
+                TERM_SCORE
+            }
+        })
+        .sum()
+}
+
+struct Match {
+    score: u32,
+    path: String,
+    summary: String,
+}
+
+// Matching, scoring and printing live here so both row sources behave alike.
+fn print_matches<'a>(
+    scopes: &[bool; NAMESPACES.len()],
+    terms: &[String],
+    rows: impl Iterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
+    out: &mut dyn Write,
+) -> Result<bool> {
+    let mut matched = rows
+        .filter(|&(namespace, _, searchable, _)| matches(namespace, searchable, scopes, terms))
+        .map(|(_, path, searchable, summary)| Match {
+            score: score(searchable, terms),
+            path: path.to_owned(),
+            summary: summary.to_owned(),
+        })
+        .collect::<Vec<_>>();
+    matched.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.path.cmp(&b.path)));
+    for hit in matched {
+        let line = if hit.summary.is_empty() {
+            hit.path
+        } else {
+            format!("{}\t{}", hit.path, hit.summary)
+        };
+        if !stdout_open(writeln!(out, "{line}"))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
     run_with(
         args,
         BufWriter::new(io::stdout().lock()),
-        |scopes, query, out| {
+        |scopes, terms, out| {
             let mut catalog =
                 BufReader::new(File::open(script).context("opening mounted search script")?);
             let mut line = String::new();
+            let mut rows = Vec::new();
             while catalog.read_line(&mut line)? != 0 {
                 if line.starts_with(ROW) {
-                    let (path, searchable): (String, String) = serde_json::from_str(&line[1..])
-                        .context("invalid mounted search catalog")?;
-                    let namespace = path.split('/').next().unwrap_or_default();
-                    if matches(namespace, &searchable, scopes, query)
-                        && !stdout_open(writeln!(out, "{path}"))?
-                    {
-                        return Ok(false);
-                    }
+                    let (path, searchable, summary): (String, String, String) =
+                        serde_json::from_str(&line[1..])
+                            .context("invalid mounted search catalog")?;
+                    let namespace = path.split('/').next().unwrap_or_default().to_owned();
+                    rows.push((namespace, path, searchable, summary));
                 }
                 line.clear();
             }
-            Ok(true)
+            print_matches(
+                scopes,
+                terms,
+                rows.iter().map(|(namespace, path, searchable, summary)| {
+                    (
+                        namespace.as_str(),
+                        path.as_str(),
+                        searchable.as_str(),
+                        summary.as_str(),
+                    )
+                }),
+                out,
+            )
         },
     )
 }
 
 /// Run the search CLI over a mounted executable's descriptor index.
 pub fn run_index(index: &[crate::SearchRow], args: &[OsString], out: impl Write) -> Result<bool> {
-    run_with(args, out, |scopes, query, out| {
-        for row in index {
-            if matches(&row.namespace, &row.searchable, scopes, query)
-                && !stdout_open(writeln!(out, "{}", row.path))?
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+    run_with(args, out, |scopes, terms, out| {
+        print_matches(
+            scopes,
+            terms,
+            index.iter().map(|row| {
+                (
+                    row.namespace.as_str(),
+                    row.path.as_str(),
+                    row.searchable.as_str(),
+                    row.summary.as_str(),
+                )
+            }),
+            out,
+        )
     })
 }
 
@@ -323,6 +402,7 @@ mod tests {
             namespace: "tools".into(),
             path: "tools/example".into(),
             searchable: "example".into(),
+            summary: String::new(),
         }];
         for on_write in [true, false] {
             let broken_pipe = io::ErrorKind::BrokenPipe;
@@ -332,6 +412,115 @@ mod tests {
             assert!(run_index(&index, &query, output(io::ErrorKind::PermissionDenied)).is_err());
             assert!(run_index(&index, &["--help".into()], output(broken_pipe)).is_err());
         }
+    }
+
+    fn row(namespace: &str, path: &str, searchable: &str, summary: &str) -> crate::SearchRow {
+        serde_json::from_value(json!({
+            "namespace": namespace,
+            "path": path,
+            "searchable": searchable,
+            "summary": summary,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn search_matches_rows_containing_every_term() {
+        let index = [
+            row("tools", "tools/both", "alpha\0beta", "two terms"),
+            row("tools", "tools/one", "alpha", "one term"),
+        ];
+        let mut out = Vec::new();
+        assert!(run_index(&index, &["alpha".into(), "beta".into()], &mut out).unwrap());
+        assert_eq!(String::from_utf8(out).unwrap(), "tools/both\ttwo terms\n");
+    }
+
+    // Mutation: scoring every hit 1 makes this test RED.
+    #[test]
+    fn search_prints_leaf_matches_before_description_matches() {
+        let index = [
+            row("tools", "tools/alpha", "alpha\0beta", ""),
+            row("tools", "tools/beta", "beta", ""),
+        ];
+        let mut out = Vec::new();
+        assert!(run_index(&index, &["beta".into()], &mut out).unwrap());
+        assert_eq!(String::from_utf8(out).unwrap(), "tools/beta\ntools/alpha\n");
+    }
+
+    #[test]
+    fn search_prints_path_and_summary_separated_by_a_tab() {
+        let index = [
+            row("tools", "tools/desc", "desc tool", "A one-line description"),
+            row("tools", "tools/bare", "bare tool", ""),
+        ];
+        let mut out = Vec::new();
+        assert!(run_index(&index, &["tool".into()], &mut out).unwrap());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "tools/bare\ntools/desc\tA one-line description\n"
+        );
+    }
+
+    #[test]
+    fn search_without_terms_lists_every_row_in_scope() {
+        let index = [
+            row("tools", "tools/beta", "beta", ""),
+            row("resources", "resources/alpha", "alpha", ""),
+            row("skills", "skills/gamma", "gamma", ""),
+        ];
+        let mut out = Vec::new();
+        assert!(run_index(&index, &[], &mut out).unwrap());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "resources/alpha\nskills/gamma\ntools/beta\n"
+        );
+        let mut out = Vec::new();
+        assert!(run_index(&index, &["--tools".into()], &mut out).unwrap());
+        assert_eq!(String::from_utf8(out).unwrap(), "tools/beta\n");
+    }
+
+    #[test]
+    fn summaries_keep_the_first_line_and_cut_at_120_characters() {
+        let cut = "notes://team/cut";
+        let cased = "notes://team/case";
+        let mut paths = Paths::for_mount(1, false).unwrap().pop().unwrap();
+        add_resource(
+            &mut paths,
+            cut,
+            Entry::resource(
+                cut,
+                &json!({"description": format!("{}雪雪 tail\nsecond line", "a".repeat(119))}),
+            ),
+        )
+        .unwrap();
+        add_resource(
+            &mut paths,
+            cased,
+            Entry::resource(
+                cased,
+                &json!({"description": "  MiXeD\tCase\r\nsecond line"}),
+            ),
+        )
+        .unwrap();
+        let tree = Tree::build(paths).unwrap();
+        let descriptor = descriptor(&tree, ROOT, "", &CatalogBudget::default()).unwrap();
+        let crate::Descriptor::Search { index, .. } = serde_json::from_slice(&descriptor).unwrap()
+        else {
+            panic!("expected search descriptor");
+        };
+        let summary = |path: &str| {
+            index
+                .iter()
+                .find(|row| row.path == path)
+                .expect("resource in descriptor")
+                .summary
+                .clone()
+        };
+        assert_eq!(
+            summary("resources/notes/team/cut"),
+            format!("{}雪", "a".repeat(119))
+        );
+        assert_eq!(summary("resources/notes/team/case"), "MiXeD Case");
     }
 
     #[test]
@@ -361,12 +550,12 @@ mod tests {
         let (script, descriptor) = build_indexes(&CatalogBudget::default()).unwrap();
 
         let relocated = "resources/notes/team/weekly-plan/~value";
-        let (_, script_searchable) = std::str::from_utf8(&script)
+        let (_, script_searchable, _) = std::str::from_utf8(&script)
             .unwrap()
             .lines()
             .filter(|line| line.starts_with(ROW))
-            .map(|line| serde_json::from_str::<(String, String)>(&line[1..]).unwrap())
-            .find(|(path, _)| path == relocated)
+            .map(|line| serde_json::from_str::<(String, String, String)>(&line[1..]).unwrap())
+            .find(|(path, _, _)| path == relocated)
             .expect("relocated resource in script");
         let crate::Descriptor::Search { index, .. } = serde_json::from_slice(&descriptor).unwrap()
         else {
