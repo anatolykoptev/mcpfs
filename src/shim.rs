@@ -7,9 +7,35 @@ enum ToolArgs {
     Help,
     Invoke {
         pretty: bool,
+        spill: bool,
         input: Vec<OsString>,
         prompt: bool,
     },
+}
+
+fn local_boolean<'a>(
+    mut args: &'a [OsString],
+    value: Option<&str>,
+    name: &str,
+    seen: bool,
+) -> Result<(bool, &'a [OsString]), String> {
+    if seen {
+        return Err(format!("Duplicate option --{name}."));
+    }
+    let value = value.or_else(|| {
+        let (next, rest) = args.split_first()?;
+        if next != "true" && next != "false" {
+            return None;
+        }
+        args = rest;
+        next.to_str()
+    });
+    let parsed = match value {
+        None | Some("true") => true,
+        Some("false") => false,
+        _ => return Err(format!("--{name} expects true or false.")),
+    };
+    Ok((parsed, args))
 }
 
 fn parse(
@@ -22,6 +48,7 @@ fn parse(
     let mut fields = Vec::new();
     let mut raw = None;
     let mut pretty = None;
+    let mut spill = None;
     let mut local_options = true;
     while let Some((arg, rest)) = args.split_first() {
         args = rest;
@@ -58,23 +85,15 @@ fn parse(
         if name.is_empty() {
             return Err("Expected a name after --.".into());
         }
-        if local_options && name == "pretty" {
-            if pretty.is_some() {
-                return Err("Duplicate option --pretty.".into());
+        if local_options && (name == "pretty" || name == "spill") {
+            let seen = if name == "pretty" { pretty } else { spill };
+            let (parsed, rest) = local_boolean(args, value, name, seen.is_some())?;
+            args = rest;
+            if name == "pretty" {
+                pretty = Some(parsed);
+            } else {
+                spill = Some(parsed);
             }
-            let value = value.or_else(|| {
-                let (next, rest) = args.split_first()?;
-                if next != "true" && next != "false" {
-                    return None;
-                }
-                args = rest;
-                next.to_str()
-            });
-            pretty = match value {
-                None | Some("true") => Some(true),
-                Some("false") => Some(false),
-                _ => return Err("--pretty expects true or false.".into()),
-            };
             continue;
         }
 
@@ -125,6 +144,7 @@ fn parse(
     };
     Ok(ToolArgs::Invoke {
         pretty: pretty.unwrap_or(false),
+        spill: spill.unwrap_or(true),
         input,
         prompt,
     })
@@ -191,6 +211,7 @@ pub(super) fn run(args: &[OsString]) -> anyhow::Result<std::process::ExitCode> {
                 }
                 ToolArgs::Invoke {
                     pretty,
+                    spill,
                     input,
                     prompt,
                 } => {
@@ -206,7 +227,7 @@ pub(super) fn run(args: &[OsString]) -> anyhow::Result<std::process::ExitCode> {
                         );
                     }
                     let (bytes, status) = client.invoke(&tool_input(&input)?)?;
-                    write_result(&bytes, pretty, status, &mut out, io::stderr().lock())?
+                    write_result(&bytes, pretty, spill, status, &mut out, io::stderr().lock())?
                 }
             }
         }
@@ -229,6 +250,7 @@ mod tests {
         let options = [
             ("name", "string"),
             ("pretty", "boolean"),
+            ("spill", "boolean"),
             ("help", "string"),
             ("bool", "boolean|string"),
             ("array", "array"),
@@ -248,12 +270,19 @@ mod tests {
         )
     }
 
-    fn input(args: &[&str]) -> (bool, Value) {
-        let ToolArgs::Invoke { pretty, input, .. } = parse_args(args, "{}", true).unwrap() else {
+    fn input(args: &[&str]) -> (bool, bool, Value) {
+        let ToolArgs::Invoke {
+            pretty,
+            spill,
+            input,
+            ..
+        } = parse_args(args, "{}", true).unwrap()
+        else {
             panic!("expected invocation")
         };
         (
             pretty,
+            spill,
             serde_json::from_slice(&oxmcp_vfs::tool_input(&input).unwrap()).unwrap(),
         )
     }
@@ -268,16 +297,21 @@ mod tests {
             input(&[
                 "--pretty",
                 "false",
+                "--spill=false",
                 "--name=--option",
                 "--array",
                 "[]",
                 "--bool"
             ]),
-            (false, json!({"name":"--option", "array":[], "bool":true}))
+            (
+                false,
+                false,
+                json!({"name":"--option", "array":[], "bool":true})
+            )
         );
         assert_eq!(
             input(&["--name=", "--int=7", "--bool=false"]),
-            (false, json!({"name":"", "int":7, "bool":false}))
+            (false, true, json!({"name":"", "int":7, "bool":false}))
         );
     }
 
@@ -287,17 +321,23 @@ mod tests {
             input(&[
                 "--pretty",
                 "true",
+                "--spill=false",
                 "--",
                 "--pretty",
+                "--spill",
                 "--help=value",
                 "--int",
                 "-2"
             ]),
-            (true, json!({"pretty":true, "help":"value", "int":-2}))
+            (
+                true,
+                false,
+                json!({"pretty":true, "spill":true, "help":"value", "int":-2})
+            )
         );
         assert_eq!(
             input(&["--pretty", "{\"key\":1}"]),
-            (true, json!({"key":1}))
+            (true, true, json!({"key":1}))
         );
         for (default, terminal, expected, prompt) in [
             ("{}", true, "{}", false),
@@ -309,6 +349,7 @@ mod tests {
                 parse_args(&[], default, terminal),
                 Ok(ToolArgs::Invoke {
                     pretty: false,
+                    spill: true,
                     input: vec![expected.into()],
                     prompt
                 })
@@ -318,6 +359,7 @@ mod tests {
             parse_args(&["-"], "-", true),
             Ok(ToolArgs::Invoke {
                 pretty: false,
+                spill: true,
                 input: vec!["-".into()],
                 prompt: false
             })
@@ -330,6 +372,8 @@ mod tests {
             &["--help=1"][..],
             &["--pretty=false", "--pretty"],
             &["--pretty=yes"],
+            &["--spill=false", "--spill"],
+            &["--spill=yes"],
             &["--name", "--int", "1"],
             &["--name=ok", "{}"],
             &["{}", "--name=ok"],

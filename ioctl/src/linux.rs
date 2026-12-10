@@ -201,14 +201,12 @@ fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32)> {
 }
 
 pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
-    let (pretty, args) = match args {
-        [flag, args @ ..] if flag == "--pretty" => (true, args),
-        _ => (false, args),
-    };
+    let (pretty, spill, args) = split_output_flags(args);
     let (bytes, status) = invoke(file, &oxmcp_vfs::tool_input(args)?)?;
     write_result(
         &bytes,
         pretty,
+        spill,
         status,
         io::stdout().lock(),
         io::stderr().lock(),

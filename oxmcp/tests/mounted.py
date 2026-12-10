@@ -197,6 +197,12 @@ def check_tool_results(tool):
     ]
     assert compact == (json.dumps(content, separators=(",", ":")) + "\n").encode()
     assert pretty.count(b"\n") > 1
+    notice = output("large")
+    assert notice.startswith(b"result saved to ")
+    first_line = notice.split(b"\n", 1)[0]
+    path = first_line[len(b"result saved to "):].rsplit(b" (", 1)[0]
+    assert os.path.getsize(path) == 65536
+    assert output("large", "--spill=false") == b"x" * 65536
 
 
 def check_cache(root, call_log):

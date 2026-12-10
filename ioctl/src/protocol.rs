@@ -1,7 +1,11 @@
 // Modified in mcpmount, a project based on openai/mcpfs.
 // Modified in OxMCP.
+use std::ffi::OsString;
 use std::io::Write;
 use std::sync::Arc;
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::{Context, Result, ensure};
 use oxmcp_vfs::{MAX_TOOL_INPUT, ToolStatus};
@@ -34,6 +38,9 @@ pub const RUN_SUCCEEDED: i32 = 1;
 pub const RUN_FAILED: i32 = 2;
 // NEXT still returns compact JSON. Decode the string before printing it.
 pub const RUN_TEXT: i32 = 3;
+// A successful result larger than this is saved to a file instead of stdout.
+pub const SPILL_BYTES: usize = 16 * 1024;
+const SPILL_HEAD: usize = 1024;
 // Available even when all buffered bytes are reserved.
 pub(crate) const INVALID_ARGUMENTS: &[u8] = br#"{"error":{"message":"expected a JSON object"}}"#;
 
@@ -188,21 +195,40 @@ impl Call {
     }
 }
 
+// Peel the leading output flags off the helper arguments a generated script passes.
+pub(crate) fn split_output_flags(mut args: &[OsString]) -> (bool, bool, &[OsString]) {
+    let mut pretty = false;
+    let mut spill = true;
+    while let Some((flag, rest)) = args.split_first() {
+        if flag == "--pretty" {
+            pretty = true;
+            args = rest;
+        } else if flag == "--no-spill" {
+            spill = false;
+            args = rest;
+        } else {
+            break;
+        }
+    }
+    (pretty, spill, args)
+}
+
 /// Write a result using the common CLI format and return its success status.
 /// A failed call writes its result to `err`, so `out` stays empty and a pipeline
-/// cannot mistake the error for data.
+/// cannot mistake the error for data. A successful result larger than SPILL_BYTES
+/// is saved to a file in the temporary directory and only its path, size and
+/// first SPILL_HEAD bytes go to `out`, when `spill` is set.
 pub fn write_result(
     bytes: &[u8],
     pretty: bool,
+    spill: bool,
     status: i32,
     mut out: impl Write,
     mut err: impl Write,
 ) -> Result<bool> {
     if status == RUN_TEXT {
         let text: String = serde_json::from_slice(bytes).context("invalid text tool result")?;
-        out.write_all(text.as_bytes())?;
-        out.flush()?;
-        return Ok(true);
+        return print_or_spill(text.as_bytes(), "txt", spill, &mut out);
     }
     let success = match status {
         RUN_SUCCEEDED => Some(true),
@@ -211,11 +237,15 @@ pub fn write_result(
     };
     if let (false, Some(success)) = (pretty, success) {
         // A daemon that reports status has already serialized compact JSON.
-        let target: &mut dyn Write = if success { &mut out } else { &mut err };
-        target.write_all(bytes)?;
-        target.write_all(b"\n")?;
-        target.flush()?;
-        return Ok(success);
+        let mut rendered = Vec::with_capacity(bytes.len() + 1);
+        rendered.extend_from_slice(bytes);
+        rendered.push(b'\n');
+        if success {
+            return print_or_spill(&rendered, "json", spill, &mut out);
+        }
+        err.write_all(&rendered)?;
+        err.flush()?;
+        return Ok(false);
     }
     let result: Value = serde_json::from_slice(bytes).context("invalid tool result")?;
     if success.is_none() {
@@ -223,15 +253,58 @@ pub fn write_result(
     }
     let success =
         success.unwrap_or_else(|| result["isError"] != true && result.get("error").is_none());
-    let target: &mut dyn Write = if success { &mut out } else { &mut err };
+    let mut rendered = Vec::new();
     if pretty {
-        serde_json::to_writer_pretty(&mut *target, &result)?;
+        serde_json::to_writer_pretty(&mut rendered, &result)?;
     } else {
-        serde_json::to_writer(&mut *target, &result)?;
+        serde_json::to_writer(&mut rendered, &result)?;
     }
-    target.write_all(b"\n")?;
-    target.flush()?;
-    Ok(success)
+    rendered.push(b'\n');
+    if success {
+        print_or_spill(&rendered, "json", spill, &mut out)
+    } else {
+        err.write_all(&rendered)?;
+        err.flush()?;
+        Ok(false)
+    }
+}
+
+fn print_or_spill(
+    rendered: &[u8],
+    extension: &str,
+    spill: bool,
+    out: &mut impl Write,
+) -> Result<bool> {
+    if !spill || rendered.len() <= SPILL_BYTES {
+        out.write_all(rendered)?;
+        out.flush()?;
+        return Ok(true);
+    }
+    let path =
+        std::env::temp_dir().join(format!("oxmcp-result-{}.{}", std::process::id(), extension));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    file.write_all(rendered)
+        .with_context(|| format!("writing {}", path.display()))?;
+    writeln!(
+        out,
+        "result saved to {} ({} bytes). Start of the file:",
+        path.display(),
+        rendered.len()
+    )?;
+    let mut end = SPILL_HEAD;
+    while end > 0 && rendered[end] & 0xc0 == 0x80 {
+        end -= 1;
+    }
+    out.write_all(&rendered[..end])?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -260,7 +333,8 @@ mod tests {
             (b"{}", true, RUN_SUCCEEDED),
         ] {
             let output = io::BufWriter::new(BrokenPipe);
-            let result = write_result(input, pretty, status, output, io::sink()).unwrap_err();
+            let result =
+                write_result(input, pretty, false, status, output, io::sink()).unwrap_err();
             assert_eq!(
                 result.downcast_ref::<io::Error>().unwrap().kind(),
                 io::ErrorKind::BrokenPipe
@@ -278,7 +352,15 @@ mod tests {
         for &(pretty, expected) in cases {
             let mut output = Vec::new();
             assert!(
-                write_result(input, pretty, RUN_SUCCEEDED, &mut output, std::io::sink()).unwrap()
+                write_result(
+                    input,
+                    pretty,
+                    false,
+                    RUN_SUCCEEDED,
+                    &mut output,
+                    std::io::sink()
+                )
+                .unwrap()
             );
             assert_eq!(output, expected);
         }
@@ -298,7 +380,7 @@ mod tests {
         ];
         for &(bytes, pretty, status) in cases {
             let (mut output, mut errors) = (Vec::new(), Vec::new());
-            assert!(!write_result(bytes, pretty, status, &mut output, &mut errors).unwrap());
+            assert!(!write_result(bytes, pretty, false, status, &mut output, &mut errors).unwrap());
             assert!(output.is_empty());
             let printed: Value = serde_json::from_slice(&errors).unwrap();
             assert_eq!(printed, serde_json::from_slice::<Value>(bytes).unwrap());
@@ -306,6 +388,140 @@ mod tests {
                 assert_eq!(errors.strip_suffix(b"\n"), Some(bytes));
             }
         }
+    }
+
+    fn spill_parts(out: &[u8]) -> (std::path::PathBuf, usize, &[u8]) {
+        let marker = b" bytes). Start of the file:\n";
+        let end = out
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .unwrap()
+            + marker.len();
+        let header = std::str::from_utf8(&out[..end - marker.len()]).unwrap();
+        let rest = header.strip_prefix("result saved to ").unwrap();
+        let (path, size) = rest.rsplit_once(" (").unwrap();
+        (path.into(), size.parse().unwrap(), &out[end..out.len() - 1])
+    }
+
+    #[test]
+    fn large_success_results_spill_to_a_file() {
+        let big = "x".repeat(64 * 1024);
+        let text_bytes = serde_json::to_vec(&big).unwrap();
+        let pid = std::process::id();
+        let temp = std::env::temp_dir();
+
+        // A RUN_TEXT result spills to a .txt file and prints the notice and head.
+        let mut out = Vec::new();
+        assert!(
+            write_result(
+                &text_bytes,
+                false,
+                true,
+                RUN_TEXT,
+                &mut out,
+                std::io::sink()
+            )
+            .unwrap()
+        );
+        assert!(out.starts_with(b"result saved to "));
+        let (path, size, head) = spill_parts(&out);
+        assert_eq!(path, temp.join(format!("oxmcp-result-{pid}.txt")));
+        assert_eq!(size, big.len());
+        assert_eq!(head, &big.as_bytes()[..1024]);
+        assert_eq!(std::fs::read(&path).unwrap(), big.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_file(&path).unwrap();
+
+        // A JSON result spills to a .json file holding exactly the printed bytes.
+        let mut out = Vec::new();
+        assert!(
+            write_result(
+                &text_bytes,
+                false,
+                true,
+                RUN_SUCCEEDED,
+                &mut out,
+                std::io::sink()
+            )
+            .unwrap()
+        );
+        let expected: Vec<u8> = [text_bytes.as_slice(), b"\n"].concat();
+        let (path, size, head) = spill_parts(&out);
+        assert_eq!(path, temp.join(format!("oxmcp-result-{pid}.json")));
+        assert_eq!(size, expected.len());
+        assert_eq!(head, &expected[..1024]);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        std::fs::remove_file(&path).unwrap();
+
+        // Without spilling the full text prints and no file exists.
+        let mut out = Vec::new();
+        assert!(
+            write_result(
+                &text_bytes,
+                false,
+                false,
+                RUN_TEXT,
+                &mut out,
+                std::io::sink()
+            )
+            .unwrap()
+        );
+        assert_eq!(out, big.as_bytes());
+        assert!(!temp.join(format!("oxmcp-result-{pid}.txt")).exists());
+
+        // Exactly 16384 rendered bytes print whole; one more byte spills.
+        let whole = "x".repeat(16384);
+        let mut out = Vec::new();
+        write_result(
+            &serde_json::to_vec(&whole).unwrap(),
+            false,
+            true,
+            RUN_TEXT,
+            &mut out,
+            std::io::sink(),
+        )
+        .unwrap();
+        assert_eq!(out, whole.as_bytes());
+        let spilled = "x".repeat(16385);
+        let mut out = Vec::new();
+        write_result(
+            &serde_json::to_vec(&spilled).unwrap(),
+            false,
+            true,
+            RUN_TEXT,
+            &mut out,
+            std::io::sink(),
+        )
+        .unwrap();
+        let (path, size, head) = spill_parts(&out);
+        assert_eq!(size, spilled.len());
+        assert_eq!(head, &spilled.as_bytes()[..1024]);
+        assert_eq!(std::fs::read(&path).unwrap(), spilled.as_bytes());
+        std::fs::remove_file(&path).unwrap();
+
+        // A head that would cut a multi-byte character is cut back to the boundary.
+        let wide = format!("{}\u{e9}{}", "a".repeat(1023), "x".repeat(16385));
+        let mut out = Vec::new();
+        write_result(
+            &serde_json::to_vec(&wide).unwrap(),
+            false,
+            true,
+            RUN_TEXT,
+            &mut out,
+            std::io::sink(),
+        )
+        .unwrap();
+        let (path, size, head) = spill_parts(&out);
+        assert_eq!(size, wide.len());
+        assert_eq!(head, "a".repeat(1023).as_bytes());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

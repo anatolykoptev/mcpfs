@@ -264,6 +264,49 @@ fn named_options_preserve_types_delimiters_and_literal_values() {
 }
 
 #[test]
+fn spill_option_reaches_the_helper_and_is_a_tool_field_after_the_delimiter() {
+    fn words(output: &Output) -> Vec<String> {
+        String::from_utf8(output.stdout.clone())
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect()
+    }
+
+    let output = shell(&descriptor(), &["--spill=false"]);
+    assert_eq!(&words(&output)[3..], ["--no-spill", "-"]);
+    let output = shell(&descriptor(), &["--spill=true"]);
+    assert_eq!(&words(&output)[3..], ["-"]);
+
+    let mut desc = descriptor();
+    desc["inputSchema"]["properties"]["spill"] = json!({"type": "boolean"});
+    assert_eq!(
+        arguments(&desc, &["--", "--spill=false"]).unwrap(),
+        json!({"spill": false})
+    );
+    let output = shell(&desc, &["--", "--spill=false"]);
+    assert_eq!(
+        &words(&output)[3..],
+        ["--fields", "spill", "boolean", "false"]
+    );
+
+    for (args, message) in [
+        (
+            &["--spill=false", "--spill"][..],
+            "Duplicate option --spill.",
+        ),
+        (&["--spill=yes"], "--spill expects true or false."),
+    ] {
+        let output = shell(&descriptor(), args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8(output.stderr).unwrap().contains(message),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn bare_calls_respect_property_counts_and_schema_constraints() {
     for (schema, empty) in [
         (json!({"additionalProperties": {"type": "string"}}), true),

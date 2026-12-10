@@ -60,6 +60,7 @@ RESULTS = {
             {"type": "image", "data": "AQI=", "mimeType": "image/png"},
         ],
     },
+    "large": {"content": [{"type": "text", "text": "x" * 65536}]},
 }
 CAPS = {
     "resources": {},
