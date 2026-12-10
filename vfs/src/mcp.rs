@@ -116,7 +116,7 @@ impl ClientHandler for Cache {
     /// The version offered when a handshake falls back to `initialize`.
     fn get_info(&self) -> ClientConfig {
         let mut info = ClientConfig::default();
-        info.protocol_version = ProtocolVersion::LATEST_WITH_INITIALIZE;
+        info.protocol_version = self.offered_version();
         info
     }
 
@@ -474,10 +474,11 @@ async fn negotiate<T: Transport<RoleClient> + 'static>(
     let preferred_versions = vec![ProtocolVersion::V_2026_07_28];
     let mode = ClientLifecycleMode::Auto {
         preferred_versions: preferred_versions.clone(),
-        legacy_version: Some(ProtocolVersion::V_2025_11_25),
+        legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
     };
     let (session, returned) = startup_attempt(
         transport,
+        Cache::default(),
         mode,
         deadline,
         allow_discover_retry.then_some(deadline),
@@ -492,16 +493,18 @@ async fn negotiate<T: Transport<RoleClient> + 'static>(
         return Err(error);
     };
     // A server that lists only older versions in its discover reply is spoken to with
-    // `initialize`, which it answers with the newest version it shares with this client.
+    // `initialize`, offering the newest of them that this client knows.
     if let Some(ClientInitializeError::NoCompatibleProtocolVersion {
         server_supported, ..
     }) = error.downcast_ref::<ClientInitializeError>()
-        && server_supported.iter().any(|version| {
-            version.has_initialize() && ProtocolVersion::KNOWN_VERSIONS.contains(version)
-        })
+        && let Some(offer) = ProtocolVersion::KNOWN_VERSIONS
+            .iter()
+            .rev()
+            .find(|version| version.has_initialize() && server_supported.contains(version))
     {
         let (session, returned) = startup_attempt(
             transport,
+            Cache::offering(offer.clone()),
             ClientLifecycleMode::Initialize,
             deadline,
             None,
@@ -525,8 +528,16 @@ async fn negotiate<T: Transport<RoleClient> + 'static>(
         && let Some(Ok(discover)) = replies.late_discover
     {
         let mode = ClientLifecycleMode::Discover { preferred_versions };
-        let (session, returned) =
-            startup_attempt(transport, mode, deadline, None, Some(discover), shutdown).await;
+        let (session, returned) = startup_attempt(
+            transport,
+            Cache::default(),
+            mode,
+            deadline,
+            None,
+            Some(discover),
+            shutdown,
+        )
+        .await;
         if let Some((transport, _)) = returned {
             close_failed_startup(transport, deadline).await;
         }
@@ -554,6 +565,7 @@ async fn close_failed_startup(mut transport: impl Transport<RoleClient>, deadlin
 
 async fn startup_attempt<T: Transport<RoleClient> + 'static>(
     transport: T,
+    cache: Cache,
     mode: ClientLifecycleMode,
     deadline: Instant,
     hold_deadline: Option<Instant>,
@@ -573,7 +585,7 @@ async fn startup_attempt<T: Transport<RoleClient> + 'static>(
     };
     let session = match timeout_at(
         deadline,
-        serve_client_with_lifecycle_and_ct(Cache::default(), transport, mode, shutdown),
+        serve_client_with_lifecycle_and_ct(cache, transport, mode, shutdown),
     )
     .await
     {
@@ -1752,6 +1764,40 @@ mod tests {
             reply(
                 &mut server,
                 init,
+                json!({"result": {
+                    "protocolVersion": "2025-06-18", "capabilities": {},
+                    "serverInfo": {"name": "fixture", "version": "1"},
+                }}),
+            )
+            .await;
+            expect_request(&mut server, "notifications/initialized").await;
+            expect_disconnect(&mut server).await;
+        });
+        let service = connect_with_lifecycle(client, true).await.unwrap();
+        assert_eq!(
+            service.peer().peer_info().unwrap().protocol_version,
+            ProtocolVersion::V_2025_06_18
+        );
+        service.cancel().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_initialize_fallback_offers_the_newest_shared_version() {
+        let (client, mut server) = startup_pair();
+        let server = tokio::spawn(async move {
+            let discover = expect_request(&mut server, "server/discover").await;
+            let mut listed = discover_reply();
+            listed["result"]["supportedVersions"] = json!(["2025-06-18", "2026-06-01"]);
+            reply(&mut server, discover, listed).await;
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            let init: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(init["method"], "initialize");
+            assert_eq!(init["params"]["protocolVersion"], "2025-06-18");
+            reply(
+                &mut server,
+                init["id"].clone(),
                 json!({"result": {
                     "protocolVersion": "2025-06-18", "capabilities": {},
                     "serverInfo": {"name": "fixture", "version": "1"},
