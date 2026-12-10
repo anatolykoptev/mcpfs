@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 const USAGE: &str = "\
-oxmcp-tool invoke TOOL_PATH [--pretty] [JSON_OBJECT | -]
+oxmcp-tool invoke TOOL_PATH [--pretty] [--no-spill] [JSON_OBJECT | -]
 oxmcp-tool search SEARCH_SCRIPT [--tools] [--resources] [--skills] [TERM...]";
 
 /// Run the helper commands used by generated tool and search scripts.

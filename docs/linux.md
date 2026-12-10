@@ -174,7 +174,9 @@ A successful call prints `structuredContent` when present, including an explicit
 
 JSON output defaults to one compact line. Add `--pretty` to indent it, or `--pretty=false` to select compact output. Both JSON modes preserve newlines inside strings as JSON escapes and end the document with a newline. Plain text keeps its original line endings.
 
-Use `--` before a tool field named `help` or `pretty`. For example, `--pretty -- --pretty=false` indents output while sending `{"pretty":false}`, and `-- --help=topic` sends `{"help":"topic"}`.
+A successful result larger than 16 KiB is saved to a file in the temporary directory, and stdout shows its path, size and first 1 KiB. `--spill=false` prints the result whole.
+
+Use `--` before a tool field named `help`, `pretty` or `spill`. For example, `--pretty -- --pretty=false` indents output while sending `{"pretty":false}`, and `-- --help=topic` sends `{"help":"topic"}`.
 
 ### Mount cache
 

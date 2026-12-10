@@ -21,6 +21,7 @@ usage_error() {
 fields=()
 raw=()
 pretty=
+spill=
 local_options=true
 while (( $# )); do
   if [[ $local_options == true ]]; then
@@ -54,6 +55,19 @@ while (( $# )); do
     shift
     continue
   fi
+  if [[ $local_options == true && $name == spill ]]; then
+    [[ -z $spill ]] || usage_error 'Duplicate option --spill.'
+    spill=true
+    if [[ $option == *=* ]]; then
+      spill=${option#*=}
+    elif [[ ${2-} == true || ${2-} == false ]]; then
+      shift
+      spill=$1
+    fi
+    [[ $spill == true || $spill == false ]] || usage_error '--spill expects true or false.'
+    shift
+    continue
+  fi
 
   (( ${#raw[@]} == 0 )) || usage_error 'Pass one JSON object, or use --name VALUE options.'
   set_value_type "$name"
@@ -73,6 +87,7 @@ done
 
 args=(invoke "$0")
 if [[ $pretty == true ]]; then args+=(--pretty); fi
+if [[ $spill == false ]]; then args+=(--no-spill); fi
 if (( ${#fields[@]} )); then
   args+=(--fields "${fields[@]}")
 elif (( ${#raw[@]} )); then

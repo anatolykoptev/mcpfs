@@ -15,7 +15,8 @@ fn descriptor() -> Value {
             "properties":{
                 "size":{"type":"string", "enum":["small","large"], "default":"small"},
                 "count":{"type":"integer", "minimum":1, "description":"Number of items."},
-                "help":{"type":"object","properties":{"topic":{"type":"string"}}}
+                "help":{"type":"object","properties":{"topic":{"type":"string"}}},
+                "spill":{"type":"object"}
             }, "additionalProperties":false
         },
         "outputSchema":{
@@ -105,6 +106,7 @@ fn manual_formats_input_and_output_as_text() {
   --size (optional)  string
     default  \"small\"
     enum  \"small\", \"large\"
+  -- --spill (optional)  object
   The schema forbids additional properties.
 
 OUTPUT SCHEMA
@@ -261,6 +263,49 @@ fn named_options_preserve_types_delimiters_and_literal_values() {
             "empty":"", "dash":"--xyz"
         })
     );
+}
+
+#[test]
+fn spill_option_reaches_the_helper_and_is_a_tool_field_after_the_delimiter() {
+    fn words(output: &Output) -> Vec<String> {
+        String::from_utf8(output.stdout.clone())
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect()
+    }
+
+    let output = shell(&descriptor(), &["--spill=false"]);
+    assert_eq!(&words(&output)[3..], ["--no-spill", "-"]);
+    let output = shell(&descriptor(), &["--spill=true"]);
+    assert_eq!(&words(&output)[3..], ["-"]);
+
+    let mut desc = descriptor();
+    desc["inputSchema"]["properties"]["spill"] = json!({"type": "boolean"});
+    assert_eq!(
+        arguments(&desc, &["--", "--spill=false"]).unwrap(),
+        json!({"spill": false})
+    );
+    let output = shell(&desc, &["--", "--spill=false"]);
+    assert_eq!(
+        &words(&output)[3..],
+        ["--fields", "spill", "boolean", "false"]
+    );
+
+    for (args, message) in [
+        (
+            &["--spill=false", "--spill"][..],
+            "Duplicate option --spill.",
+        ),
+        (&["--spill=yes"], "--spill expects true or false."),
+    ] {
+        let output = shell(&descriptor(), args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8(output.stderr).unwrap().contains(message),
+            "{args:?}"
+        );
+    }
 }
 
 #[test]

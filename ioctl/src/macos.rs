@@ -12,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 use oxmcp_vfs::MAX_TOOL_INPUT;
 
 use crate::lookup::{BUFFER_LIMIT, CHUNK_BYTES, Command, DIRECTORY, OpenName};
+use crate::protocol::split_output_flags;
 use crate::{RUN_FAILED, RUN_SUCCEEDED, RUN_TEXT, write_result};
 
 fn filesystem(file: &File) -> io::Result<libc::statfs> {
@@ -122,14 +123,12 @@ fn exchange(session: &File, input: &[u8]) -> Result<(Vec<u8>, i32)> {
 }
 
 pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
-    let (pretty, args) = match args {
-        [flag, args @ ..] if flag == "--pretty" => (true, args),
-        _ => (false, args),
-    };
+    let (pretty, spill, args) = split_output_flags(args);
     let (bytes, status) = invoke(file, &oxmcp_vfs::tool_input(args)?)?;
     write_result(
         &bytes,
         pretty,
+        spill,
         status,
         io::stdout().lock(),
         io::stderr().lock(),

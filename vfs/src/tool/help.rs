@@ -408,7 +408,7 @@ fn schema(
         work.0.ok_or(fmt::Error)?;
         let named = flags && option_type != "json-only" && super::is_option_name(name);
         let prefix = match *name {
-            "help" | "pretty" if named => "-- --",
+            "help" | "pretty" | "spill" if named => "-- --",
             _ if named => "--",
             _ => "",
         };
