@@ -45,7 +45,7 @@ fn search_matches_all_terms_and_prints_descriptions() {
         "#[\"tools/lookup\",\"lookup the arguments\",\"Return the arguments\"]"
     )
     .unwrap();
-    writeln!(script, "#[\"tools/echo\",\"echo a value\",\"\"]").unwrap();
+    writeln!(script, "#[\"tools/echo\",\"echo lookup a value\",\"\"]").unwrap();
     script.into_inner().unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_oxmcp-tool"))

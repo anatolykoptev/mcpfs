@@ -24,12 +24,16 @@ fn attr<'a>(entry: &'a Entry, name: &str) -> Option<&'a str> {
     std::str::from_utf8(entry.attrs.get(name)?).ok()
 }
 
-fn one_line(description: &str) -> &str {
-    let line = description.lines().next().unwrap_or_default().trim();
-    match line.char_indices().nth(SUMMARY_CHARS) {
-        Some((byte, _)) => &line[..byte],
-        None => line,
-    }
+fn one_line(description: &str) -> String {
+    description
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(SUMMARY_CHARS)
+        .collect()
 }
 
 fn searchable(
@@ -77,7 +81,7 @@ fn searchable(
     }
     let extra =
         [name, resource_uri, description].map(|text| text.filter(|text| *text != displayed));
-    let summary = description.map(one_line).unwrap_or_default().to_owned();
+    let summary = description.map(one_line).unwrap_or_default();
     // Bound the temporary lowercase strings as well as the serialized index.
     let source_bytes =
         displayed.len() + extra.iter().flatten().map(|v| v.len()).sum::<usize>() + summary.len();
@@ -135,13 +139,6 @@ pub(crate) fn descriptor(
     prefix: &str,
     budget: &CatalogBudget,
 ) -> Result<Vec<u8>> {
-    #[derive(serde::Serialize)]
-    struct Row<'a> {
-        namespace: &'a str,
-        path: &'a str,
-        searchable: &'a str,
-        summary: &'a str,
-    }
     budget.write_bytes(|out| {
         out.write_all(br#"{"version":1,"kind":"search","command":"search.exe","index":["#)?;
         let mut first = true;
@@ -157,11 +154,11 @@ pub(crate) fn descriptor(
                 first = false;
                 serde_json::to_writer(
                     &mut *out,
-                    &Row {
-                        namespace,
-                        path,
-                        searchable,
-                        summary,
+                    &crate::SearchRow {
+                        namespace: namespace.to_owned(),
+                        path: path.to_owned(),
+                        searchable: searchable.to_owned(),
+                        summary: summary.to_owned(),
                     },
                 )?;
                 Ok(())
@@ -499,7 +496,10 @@ mod tests {
         add_resource(
             &mut paths,
             cased,
-            Entry::resource(cased, &json!({"description": "  MiXeD Case\nsecond line"})),
+            Entry::resource(
+                cased,
+                &json!({"description": "  MiXeD\tCase\r\nsecond line"}),
+            ),
         )
         .unwrap();
         let tree = Tree::build(paths).unwrap();
