@@ -515,8 +515,10 @@ mod tests {
         let failure = serde_json::to_vec(&serde_json::json!({"error": {"message": big}})).unwrap();
         assert!(!write_result(&failure, false, true, RUN_FAILED, &mut out, &mut errors).unwrap());
         assert!(out.is_empty());
+        assert_eq!(errors.strip_suffix(b"\n"), Some(failure.as_slice()));
         assert!(errors.len() > SPILL_BYTES);
         assert!(!temp.join(format!("oxmcp-result-{pid}-0.txt")).exists());
+        assert!(!temp.join(format!("oxmcp-result-{pid}-0.json")).exists());
 
         // Exactly 16384 rendered bytes print whole; one more byte spills.
         let whole = "x".repeat(16384);
