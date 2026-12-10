@@ -95,7 +95,6 @@ fn manual_formats_input_and_output_as_text() {
     );
     let manual = String::from_utf8(output.stdout).unwrap();
     assert!(manual.contains("DESCRIPTION\n  Pick a size.\n  Return the result."));
-    assert!(manual.contains("-- --pretty=VALUE or -- --help=VALUE"));
     assert_eq!(
         manual.split_once("INPUT SCHEMA\n").unwrap().1,
         "  --count (required)  integer
@@ -116,6 +115,51 @@ OUTPUT SCHEMA
         ok (optional)  boolean
 "
     );
+}
+
+#[test]
+fn help_page_drops_the_options_block_that_every_tool_repeated() {
+    let output = shell(&descriptor(), &["--help"]);
+    assert!(output.status.success());
+    let manual = String::from_utf8(output.stdout).unwrap();
+    assert!(!manual.contains("\nOPTIONS\n"), "{manual}");
+    assert!(!manual.contains("Show this page."), "{manual}");
+    assert!(
+        manual.contains("choose [--pretty] TOOL_OPTIONS"),
+        "{manual}"
+    );
+    assert!(manual.contains("INPUT SCHEMA"), "{manual}");
+}
+
+#[test]
+fn the_name_line_marks_read_only_and_destructive_tools() {
+    for (annotations, name) in [
+        (json!({"readOnlyHint": true}), "  choose [read-only]\n"),
+        (json!({"destructiveHint": true}), "  choose [destructive]\n"),
+        (
+            json!({"readOnlyHint": true, "destructiveHint": true}),
+            "  choose [read-only]\n",
+        ),
+        (json!({"readOnlyHint": "true"}), "  choose\n"),
+    ] {
+        let mut desc = descriptor();
+        desc["annotations"] = annotations;
+        let manual = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
+        assert!(manual.contains(&format!("NAME\n{name}")), "{manual}");
+    }
+    let manual = String::from_utf8(shell(&descriptor(), &["--help"]).stdout).unwrap();
+    assert!(manual.contains("NAME\n  choose\n"), "{manual}");
+}
+
+#[test]
+fn the_windows_descriptor_help_carries_the_name_line_marker() {
+    let mut desc = descriptor();
+    desc["annotations"] = json!({"readOnlyHint": true});
+    let bytes = super::descriptor("choose", "choose", &desc).unwrap();
+    let Descriptor::Tool { help, .. } = serde_json::from_slice(&bytes).unwrap() else {
+        panic!("expected tool descriptor")
+    };
+    assert!(help.contains("NAME\n  choose [read-only]\n"), "{help}");
 }
 
 #[test]

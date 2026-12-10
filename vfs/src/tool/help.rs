@@ -512,7 +512,14 @@ fn render(
             .iter()
             .any(|(name, hint)| super::is_option_name(name) && hint != "json-only");
     out.write_str("NAME\n")?;
-    line(out, 2, &visible(name))?;
+    let marker = if crate::tool_filter::is_read_only(desc) {
+        " [read-only]"
+    } else if desc["annotations"]["destructiveHint"].as_bool() == Some(true) {
+        " [destructive]"
+    } else {
+        ""
+    };
+    line(out, 2, &format!("{}{marker}", visible(name)))?;
     out.write_str("\nDESCRIPTION\n")?;
     line(out, 2, description)?;
     writeln!(out, "\nSYNOPSIS\n  {command} --help")?;
@@ -526,7 +533,7 @@ fn render(
         out,
         "  {command} [--pretty] < input.json\n  {command} [--pretty] 'JSON_OBJECT'\n"
     )?;
-    out.write_str("\nOPTIONS\n  --help  Show this page.\n  --pretty[=true|false]  Indent JSON output. JSON defaults to one compact line.\n  --  Pass remaining options to the tool. Use -- --pretty=VALUE or -- --help=VALUE.\n\nINPUT SCHEMA\n")?;
+    out.write_str("\nINPUT SCHEMA\n")?;
     if fallback == "json-only" || fields.values().any(|hint| hint == "json-only") {
         line(
             out,
