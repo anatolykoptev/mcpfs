@@ -105,6 +105,10 @@ tar -xzf oxmcp-$v-$t.tar.gz
 
 Keep `oxmcp` and `oxmcp-tool` in the same directory. `curl` leaves no quarantine flag on the macOS archive; a browser download needs `xattr -d com.apple.quarantine oxmcp oxmcp-tool` first. The [Releases](https://github.com/anatolykoptev/oxmcp/releases) page has every archive with its `.sha256` file.
 
+**npm** (downloads the matching release archive and verifies its SHA-256): `npm i -g oxmcp`.
+
+**crates.io**: `cargo install oxmcp oxmcp-tool` (macOS needs both binaries; on Linux `oxmcp` alone is enough).
+
 **From source** with stable Rust: `cargo build --workspace --locked --release`.
 
 Platforms:
@@ -183,6 +187,7 @@ Stop it with `launchctl bootout gui/$(id -u)/run.oxmcp.mount`. Platform details:
 | `--command PROGRAM [ARGS...]` | Starts a local server for a `stdio://` URI in the named form. The single-server form is `stdio:// MOUNTPOINT -- PROGRAM [ARGS...]`. |
 | `--resource URI` | Mounts a concrete resource from a template or an unlisted URI. |
 | `--request-timeout SECONDS` | Deadline for each resource read and tool call. Default 5, at most 3600. Also settable per named server. |
+| `--cache-dir DIR` | Stores each server's catalog under DIR; a server that fails to start is mounted from its cache. Without it the mount uses the operating system's cache directory. |
 | `--bearer-token-file PATH` | Reads an HTTP server's token from a private file on every request (Linux, macOS). |
 | `--bearer-token-command PROGRAM` | Gets the token from a program, refreshed on expiry and after HTTP 401. |
 | `--bearer-token-env VAR` | Reads the token from an environment variable (named form). Without any token option, a single server uses `OXMCP_BEARER_TOKEN`. |

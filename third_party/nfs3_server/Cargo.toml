@@ -13,8 +13,8 @@
 [package]
 edition = "2024"
 rust-version = "1.88"
-name = "nfs3_server"
-version = "0.11.1"
+name = "oxmcp-nfs3-server"
+version = "0.11.2"
 authors = [
     "Vaiz",
     "Yucheng Low <ylow@xethub.com>",
@@ -25,6 +25,7 @@ include = [
     "src/*",
     "Cargo.toml",
     "LICENSE",
+    "MODIFICATIONS.md",
     "README.md",
 ]
 publish = true
@@ -33,8 +34,8 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "A Rust NFSv3 Server implementation"
-homepage = "https://github.com/Vaiz/nfs3"
+description = "OxMCP fork of the nfs3_server NFSv3 server crate (BSD-3-Clause, see MODIFICATIONS.md)"
+homepage = "https://github.com/anatolykoptev/oxmcp"
 readme = "README.md"
 keywords = [
     "nfs",
@@ -45,7 +46,7 @@ categories = [
     "filesystem",
 ]
 license = "BSD-3-Clause"
-repository = "https://github.com/Vaiz/nfs3"
+repository = "https://github.com/anatolykoptev/oxmcp"
 
 [package.metadata.docs.rs]
 all-features = true

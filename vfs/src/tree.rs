@@ -211,10 +211,34 @@ pub(crate) struct Paths {
     entries: Vec<Entry>,
     pub(crate) bytes: CatalogBudget,
     remaining: Arc<Mutex<usize>>,
+    nodes: Arc<Mutex<usize>>,
     projections: usize,
     naming: NamingPolicy,
     windows_prefix: usize,
     windows_skill_roots: BTreeMap<usize, String>,
+}
+
+/// The bytes and projected nodes one catalog build attempt took from the budgets its
+/// mount shares. Releasing returns them when the attempt is discarded.
+pub(crate) struct Reservation {
+    bytes: CatalogBudget,
+    remaining: Arc<Mutex<usize>>,
+    nodes: Arc<Mutex<usize>>,
+}
+
+impl Reservation {
+    #[cfg(test)]
+    pub(crate) fn remaining_nodes(&self) -> usize {
+        *self.remaining.lock().unwrap()
+    }
+
+    pub(crate) fn release(&self) {
+        self.bytes.refund();
+        let mut nodes = self.nodes.lock().unwrap();
+        let mut remaining = self.remaining.lock().unwrap();
+        *remaining = remaining.saturating_add(*nodes);
+        *nodes = 0;
+    }
 }
 
 impl Paths {
@@ -243,7 +267,7 @@ impl Paths {
             .context("catalog exceeds projected node limit")?;
         let mut paths = Self::with_limit(servers, named, node_limit)?;
         if let ToolForm::Executable(image) = tools {
-            paths[0].bytes.charge(image.len())?;
+            paths[0].bytes.charge_fixed(image.len())?;
             let published = windows_names::servers(names)?;
             for (index, path) in paths.iter_mut().enumerate() {
                 path.naming = naming;
@@ -272,14 +296,39 @@ impl Paths {
             .map(|_| Self {
                 paths: BTreeMap::new(),
                 entries: Vec::new(),
-                bytes: bytes.clone(),
+                bytes: bytes.child(),
                 remaining: remaining.clone(),
+                nodes: Arc::default(),
                 projections: if named { 2 } else { 1 },
                 naming: NamingPolicy::Posix,
                 windows_prefix: 0,
                 windows_skill_roots: BTreeMap::new(),
             })
             .collect())
+    }
+
+    pub(crate) fn reservation(&self) -> Reservation {
+        Reservation {
+            bytes: self.bytes.clone(),
+            remaining: Arc::clone(&self.remaining),
+            nodes: Arc::clone(&self.nodes),
+        }
+    }
+
+    /// A fresh collector for replaying a recorded catalog: it draws on the byte pool
+    /// and the node budget of the discovery that failed, with reservations of its own.
+    pub(crate) fn for_replay(&self) -> Paths {
+        Paths {
+            paths: BTreeMap::new(),
+            entries: Vec::new(),
+            bytes: self.bytes.child(),
+            remaining: Arc::clone(&self.remaining),
+            nodes: Arc::default(),
+            projections: self.projections,
+            naming: self.naming,
+            windows_prefix: self.windows_prefix,
+            windows_skill_roots: BTreeMap::new(),
+        }
     }
 
     pub(crate) fn naming(&self) -> NamingPolicy {
@@ -471,6 +520,8 @@ impl Paths {
                 *remaining = remaining
                     .checked_sub(cost)
                     .context("catalog exceeds projected node limit")?;
+                let mut nodes = self.nodes.lock().unwrap();
+                *nodes = nodes.saturating_add(cost);
                 slot.insert(new_id);
                 Ok(new_id)
             }
@@ -1065,6 +1116,17 @@ impl Default for Paths {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_shared_launcher_image_charge_survives_a_failed_first_server() {
+        let image = ToolForm::Executable(Arc::from(vec![0u8; 4096]));
+        let paths =
+            Paths::for_mount_options(2, ["a", "b"].into_iter(), NamingPolicy::Windows, &image)
+                .unwrap();
+        let after_charge = paths[1].bytes.remaining();
+        paths[0].bytes.refund();
+        assert_eq!(paths[1].bytes.remaining(), after_charge);
+    }
 
     #[test]
     #[cfg(target_pointer_width = "64")]

@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use oxmcp_vfs::{MountOptions, OpenLimits, Vfs, parse_mount};
+use oxmcp_vfs::{MountOptions, OpenLimits, Vfs, apply_default_cache_dir, parse_mount};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use windows::Win32::System::LibraryLoader::{
@@ -185,7 +185,8 @@ fn init_winfsp() -> Result<()> {
 }
 
 fn mount(args: &[OsString]) -> Result<()> {
-    let (path, servers, request_timeout) = parse_mount(args)?;
+    let (path, mut servers, request_timeout) = parse_mount(args)?;
+    apply_default_cache_dir(&mut servers);
     let path = mountpoint(path)?;
     let shim = std::env::current_exe()?.with_file_name("oxmcp-tool.exe");
     let image = std::fs::read(&shim).with_context(|| {

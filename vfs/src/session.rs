@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::catalog_cache;
 use crate::tool_filter::ToolFilter;
 use crate::{
     DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, policy,
@@ -80,6 +81,7 @@ pub struct Server {
     token_file: Option<crate::token::TokenFile>,
     command: Vec<OsString>,
     policy_command: Option<(PathBuf, Duration)>,
+    cache_dir: Option<PathBuf>,
 }
 
 impl Server {
@@ -104,6 +106,7 @@ impl Server {
             token_file: None,
             command: Vec::new(),
             policy_command: None,
+            cache_dir: None,
         };
         while !options.is_empty() {
             match options {
@@ -237,6 +240,30 @@ impl Server {
         Ok(server)
     }
 
+    /// Whether the server sends a credential: a bearer token (`token` is what
+    /// `bearer_token` resolved) or HTTP Basic userinfo in the URL, which the HTTP
+    /// client sends on every request.
+    fn sends_credential(&self, token: &Result<Option<String>>) -> bool {
+        self.token_source_count() > 0
+            || !matches!(token, Ok(None))
+            || url::Url::parse(&self.uri)
+                .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+    }
+
+    // No cache directory (the library default), no readable working directory, or a
+    // server that sends a credential: the server mounts without a cache.
+    fn cache(&self, token: &Result<Option<String>>) -> Option<Cache> {
+        if self.sends_credential(token) {
+            return None;
+        }
+        let dir = self.cache_dir.clone()?;
+        let cwd = std::env::current_dir().ok()?;
+        Some(Cache {
+            dir,
+            key: catalog_cache::key(&self.uri, &self.command, Some(&cwd)),
+        })
+    }
+
     fn has_token_file(&self) -> bool {
         #[cfg(unix)]
         return self.token_file.is_some();
@@ -353,6 +380,11 @@ impl Server {
     }
 }
 
+struct Cache {
+    dir: PathBuf,
+    key: catalog_cache::Key,
+}
+
 /// The default-token variables as they were at process start, each kept with its own name.
 /// Set once by [`take_token_env`]; the one source for default and explicit
 /// `--bearer-token-env` resolution of those names.
@@ -456,8 +488,9 @@ fn take_request_timeout<'a>(
         seconds
             .to_str()
             .and_then(|seconds| seconds.parse().ok())
+            .filter(|seconds| *seconds > 0.0 && *seconds <= MAX_REQUEST_TIMEOUT.as_secs_f64())
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-            .filter(|seconds| !seconds.is_zero() && *seconds <= MAX_REQUEST_TIMEOUT)
+            .filter(|seconds| !seconds.is_zero())
             .with_context(invalid)?,
     );
     Ok(rest)
@@ -468,6 +501,7 @@ fn leading_options<'a>(
     timeout: &mut Option<Duration>,
     policy: &mut Option<PathBuf>,
     policy_timeout: &mut Option<Duration>,
+    cache_dir: &mut Option<PathBuf>,
     deprecated: &mut Deprecated,
 ) -> Result<&'a [OsString]> {
     // In the legacy named form the first token is a mountpoint, even if it
@@ -486,6 +520,15 @@ fn leading_options<'a>(
                 };
                 ensure!(!program.is_empty(), "--policy-command requires a program");
                 *policy = Some(program.into());
+                args = tail;
+            }
+            [flag, ..] if flag == "--cache-dir" => {
+                ensure!(cache_dir.is_none(), "duplicate --cache-dir");
+                let [_, value, tail @ ..] = args else {
+                    bail!("--cache-dir requires a directory");
+                };
+                ensure!(!value.is_empty(), "--cache-dir requires a directory");
+                *cache_dir = Some(PathBuf::from(value));
                 args = tail;
             }
             [flag, ..] if flag == "--policy-timeout" => {
@@ -529,11 +572,13 @@ fn parse_mount_options<'a>(
     let mut timeout = None;
     let mut policy = None;
     let mut policy_timeout = None;
+    let mut cache_dir = None;
     let args = leading_options(
         args,
         &mut timeout,
         &mut policy,
         &mut policy_timeout,
+        &mut cache_dir,
         deprecated,
     )?;
     ensure!(
@@ -582,6 +627,9 @@ fn parse_mount_options<'a>(
             )?);
         }
         servers[0].policy_command = policy;
+        for server in &mut servers {
+            server.cache_dir = cache_dir.clone();
+        }
         return Ok((
             Path::new(first),
             servers,
@@ -593,11 +641,29 @@ fn parse_mount_options<'a>(
     };
     let mut server = Server::parse(None, first, options, &mut timeout, deprecated)?;
     server.policy_command = policy;
+    server.cache_dir = cache_dir;
     Ok((
         Path::new(mount),
         vec![server],
         timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
     ))
+}
+
+/// Give every server without `--cache-dir` the operating system's default catalog
+/// cache directory. A system without a default keeps no cache. The mount adapters
+/// call this after [`parse_mount`]; library callers decide for themselves.
+pub fn apply_default_cache_dir(servers: &mut [Server]) {
+    let Some(default) = catalog_cache::default_dir() else {
+        report(format_args!(
+            "catalog cache: no default cache directory on this system, mounting without a cache"
+        ));
+        return;
+    };
+    for server in servers {
+        if server.cache_dir.is_none() {
+            server.cache_dir = Some(default.clone());
+        }
+    }
 }
 
 /// How one server's startup ended, as shown in the mount's `status` file.
@@ -613,6 +679,18 @@ struct Started {
     status: ServerStatus,
 }
 
+/// A startup stopped by a cancel signal: not a server failure, so nothing is reported for it.
+#[derive(Debug)]
+struct StartupCancelled;
+
+impl std::fmt::Display for StartupCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("startup cancelled")
+    }
+}
+
+impl std::error::Error for StartupCancelled {}
+
 async fn start_server(
     mut server: Server,
     token_envs: Arc<[String]>,
@@ -623,15 +701,67 @@ async fn start_server(
     let bytes = paths.bytes.clone();
     let naming = paths.naming();
     let name = server.name.clone();
-    let (tree, service, outcome) =
-        match connect_server(&mut server, &token_envs, &mut cancelled, tools, paths).await {
-            Ok((tree, service)) => (tree, Some(service), Ok(())),
-            Err(error) => {
-                let error = redact_endpoint(format!("{error:#}"), &server.uri);
-                report(format_args!("{error}"));
-                (tree::Tree::empty(bytes, naming)?, None, Err(error))
+    let label = name.clone().unwrap_or_else(|| "MCP server".into());
+    let token = server.bearer_token();
+    let cache = server.cache(&token);
+    let replay = cache.as_ref().map(|_| paths.for_replay());
+    let live = paths.reservation();
+    let (tree, service, outcome) = match connect_server(
+        &mut server,
+        token,
+        &token_envs,
+        &mut cancelled,
+        tools,
+        paths,
+    )
+    .await
+    {
+        Ok((tree, service, recording)) => {
+            if let Some(cache) = &cache
+                && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, &recording)
+            {
+                report(format_args!(
+                    "catalog cache: could not store the recording for {label}: {error:#}"
+                ));
             }
-        };
+            (tree, Some(service), Ok(()))
+        }
+        Err(error) => {
+            let text = redact_endpoint(format!("{error:#}"), &server.uri);
+            if error.downcast_ref::<StartupCancelled>().is_none() {
+                report(format_args!("{text}"));
+            }
+            live.release();
+            let cached = cache
+                .as_ref()
+                .and_then(|cache| catalog_cache::load(&cache.dir, &cache.key));
+            let tree = match (replay, cached) {
+                (Some(paths), Some(recording)) => {
+                    let replayed = paths.reservation();
+                    match mcp::catalog(
+                        &mcp::Source::replay(recording),
+                        &server.resources,
+                        &server.tool_filter,
+                        tools,
+                        paths,
+                    )
+                    .await
+                    {
+                        Ok(tree) => tree,
+                        Err(replay_error) => {
+                            replayed.release();
+                            report(format_args!(
+                                "catalog cache: could not replay the recording for {label}: {replay_error:#}"
+                            ));
+                            tree::Tree::empty(bytes, naming)?
+                        }
+                    }
+                }
+                _ => tree::Tree::empty(bytes, naming)?,
+            };
+            (tree, None, Err(text))
+        }
+    };
     Ok(Started {
         status: ServerStatus {
             name,
@@ -645,19 +775,18 @@ async fn start_server(
 
 async fn connect_server(
     server: &mut Server,
+    token: Result<Option<String>>,
     token_envs: &Arc<[String]>,
     cancelled: &mut watch::Receiver<()>,
     tools: &ToolForm,
     paths: tree::Paths,
-) -> Result<(tree::Tree, mcp::Session)> {
+) -> Result<(tree::Tree, mcp::Session, mcp::Recording)> {
     let label = server.name.clone().unwrap_or_else(|| "MCP server".into());
     #[cfg(unix)]
     server
         .check_token_file()
         .with_context(|| format!("connecting to {label}"))?;
-    let token = server
-        .bearer_token()
-        .with_context(|| format!("connecting to {label}"))?;
+    let token = token.with_context(|| format!("connecting to {label}"))?;
     server
         .check_bearer_transport(token.is_some())
         .with_context(|| format!("connecting to {label}"))?;
@@ -665,7 +794,7 @@ async fn connect_server(
     let connect = mcp::connect(&server.uri, &server.command, auth, token_envs);
     let service = tokio::select! {
         biased;
-        _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
+        _ = cancelled.changed() => Err(StartupCancelled.into()),
         result = connect => result.with_context(|| format!("connecting to {label}")),
     }?;
     let source = mcp::Source::live(service.peer().clone())
@@ -685,11 +814,11 @@ async fn connect_server(
     };
     let tree = tokio::select! {
         biased;
-        _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
+        _ = cancelled.changed() => Err(StartupCancelled.into()),
         result = discover => result.with_context(|| format!("discovering {label}")),
     };
     match tree {
-        Ok(tree) => Ok((tree, service)),
+        Ok(tree) => Ok((tree, service, source.recording())),
         Err(error) => {
             if let Err(close) = service.cancel().await {
                 report(format_args!("closing {label}: {close:#}"));
@@ -1277,6 +1406,79 @@ mod tests {
     }
 
     #[test]
+    fn a_url_with_userinfo_keeps_no_catalog_cache() {
+        // Mutation: drop the userinfo check in `sends_credential` -> this test fails.
+        for (uri, cached) in [
+            ("https://user:secret@example.test/mcp", false),
+            ("https://user@example.test/mcp", false),
+            ("https://example.test/mcp", true),
+        ] {
+            let args = ["--cache-dir", "/tmp/oxmcp-cache", uri, "/mnt"];
+            let (_, servers, _) = parse_mount(&args.map(OsString::from)).unwrap();
+            assert_eq!(servers[0].cache(&Ok(None)).is_some(), cached, "{uri}");
+        }
+    }
+
+    #[test]
+    fn cache_dir_reaches_every_server_and_rejects_empty_and_duplicate_values() {
+        let named = [
+            "--cache-dir",
+            "/tmp/oxmcp-cache",
+            "/mnt",
+            "--server",
+            "a",
+            "stdio://",
+            "--command",
+            "fixture",
+            "--server",
+            "b",
+            "https://example.test",
+        ];
+        let (_, servers, _) = parse_mount(&named.map(OsString::from)).unwrap();
+        assert_eq!(
+            servers
+                .iter()
+                .map(|server| server.cache_dir.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some(Path::new("/tmp/oxmcp-cache")); 2]
+        );
+        let single = [
+            "--cache-dir",
+            "/tmp/oxmcp-cache",
+            "stdio://",
+            "/mnt",
+            "--",
+            "fixture",
+        ];
+        let (_, servers, _) = parse_mount(&single.map(OsString::from)).unwrap();
+        assert_eq!(
+            servers[0].cache_dir,
+            Some(PathBuf::from("/tmp/oxmcp-cache"))
+        );
+        for (invalid, expected) in [
+            (
+                vec![
+                    "--cache-dir",
+                    "a",
+                    "--cache-dir",
+                    "b",
+                    "https://example.test",
+                    "/mnt",
+                ],
+                "duplicate --cache-dir",
+            ),
+            (
+                vec!["--cache-dir", "", "https://example.test", "/mnt"],
+                "--cache-dir requires a directory",
+            ),
+            (vec!["--cache-dir"], "--cache-dir requires a directory"),
+        ] {
+            let args: Vec<_> = invalid.iter().map(OsString::from).collect();
+            assert_eq!(parse_mount(&args).err().unwrap().to_string(), expected);
+        }
+    }
+
+    #[test]
     fn policy_timeout_rejects_missing_or_invalid_seconds() {
         for value in [
             None,
@@ -1699,7 +1901,16 @@ mod tests {
         let parse = |seconds: &str| {
             parse_mount(&mount_args(&["--request-timeout", seconds])).map(|(_, servers, _)| servers)
         };
-        for bad in ["0", "-1", "nan", "3600.5", "1e9"] {
+        // Mutation: converting before comparing (the old order) makes this RED BY ASSERTION.
+        for bad in [
+            "0",
+            "-1",
+            "nan",
+            "1e-10",
+            "3600.0000000001",
+            "3600.5",
+            "1e9",
+        ] {
             let error = parse(bad)
                 .err()
                 .unwrap_or_else(|| panic!("{bad} was accepted"));
@@ -2089,5 +2300,137 @@ mod tests {
         assert!(text.contains("bearer token for api"), "{text}");
         assert!(text.contains(path.to_str().unwrap()), "{text}");
         assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_discovery_keeps_none_of_its_catalog_charges() {
+        use crate::catalog_budget::CatalogBudget;
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let args = vec![
+            OsString::from("/mnt"),
+            OsString::from("--server"),
+            OsString::from("a"),
+            OsString::from("stdio://"),
+            OsString::from("--command"),
+            OsString::from(python),
+            script.into_os_string(),
+            OsString::from("--fail-tools-page-2"),
+        ];
+        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let server = servers.pop().unwrap();
+        let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
+        let bytes = paths.bytes.clone();
+        let before = paths.bytes.remaining();
+        let (_cancel, cancelled) = watch::channel(());
+        let started = start_server(
+            server,
+            Arc::from([]),
+            cancelled,
+            &ToolForm::bash("oxmcp-tool"),
+            paths,
+        )
+        .await
+        .unwrap();
+        let error = started.status.outcome.as_ref().unwrap_err();
+        assert!(error.contains("tools page 2"), "{error}");
+        let probe = CatalogBudget::with_limit(before);
+        tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
+        let empty_cost = before - probe.remaining();
+        assert_eq!(bytes.remaining(), before - empty_cost);
+    }
+
+    // Mutation: drop the `replayed.release()` call in `start_server` -> this goes RED.
+    #[tokio::test]
+    async fn a_discarded_replay_leaves_the_budgets_as_they_were() {
+        use crate::catalog_budget::CatalogBudget;
+        let cache = tempfile::tempdir().unwrap();
+        let marker = cache.path().join("fail");
+        let args = crate::tests::cached_fixture_args(cache.path(), &marker, "");
+        let (_cancel, cancelled) = watch::channel(());
+        let tools = ToolForm::bash("oxmcp-tool");
+        let start = |limit: usize| {
+            let (_, mut servers, _) = parse_mount(&args).unwrap();
+            let mut paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
+            paths.bytes = CatalogBudget::with_limit(limit);
+            (servers.pop().unwrap(), paths)
+        };
+        let (server, paths) = start(1 << 30);
+        let started = start_server(server, Arc::from([]), cancelled.clone(), &tools, paths)
+            .await
+            .unwrap();
+        started.status.outcome.as_ref().unwrap();
+        started.service.unwrap().cancel().await.unwrap();
+
+        // With the marker the live attempt fails at once and the replay is the only build:
+        // one byte less than it needs makes it fail part-way.
+        std::fs::write(&marker, b"").unwrap();
+        let (server, paths) = start(1 << 30);
+        let bytes = paths.bytes.clone();
+        let started = start_server(server, Arc::from([]), cancelled.clone(), &tools, paths)
+            .await
+            .unwrap();
+        assert!(started.status.outcome.is_err());
+        let limit = (1 << 30) - bytes.remaining() - 1;
+        let (server, paths) = start(limit);
+        let bytes = paths.bytes.clone();
+        let shared = paths.reservation();
+        let nodes = shared.remaining_nodes();
+        let started = start_server(server, Arc::from([]), cancelled, &tools, paths)
+            .await
+            .expect("the empty fallback must fit what the discarded replay released");
+        assert!(started.status.outcome.is_err());
+        let probe = CatalogBudget::with_limit(limit);
+        tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
+        assert_eq!(bytes.remaining(), probe.remaining());
+        assert_eq!(shared.remaining_nodes(), nodes);
+    }
+
+    // Mutation: restore the unconditional `report(format_args!("{error}"))` -> the first assertion goes RED.
+    #[tokio::test]
+    async fn startup_cancellation_is_not_reported_as_a_failure() {
+        let cache = tempfile::tempdir().unwrap();
+        let marker = cache.path().join("fail");
+        let args = crate::tests::cached_fixture_args(cache.path(), &marker, "");
+        // The select is biased and polls the cancel first, so a set cancel wins before any connect.
+        let (cancel, cancelled) = watch::channel(());
+        cancel.send_replace(());
+        let captured = crate::Captured::start();
+        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
+        let started = start_server(
+            servers.pop().unwrap(),
+            Arc::from([]),
+            cancelled,
+            &ToolForm::bash("oxmcp-tool"),
+            paths,
+        )
+        .await
+        .unwrap();
+        assert!(captured.lines().is_empty(), "{:?}", captured.lines());
+        let error = started.status.outcome.as_ref().unwrap_err();
+        assert!(error.contains("startup cancelled"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_real_startup_failure_is_reported() {
+        let args: Vec<OsString> = ["stdio://", "/mount", "--", "/nonexistent/oxmcp-test-server"]
+            .map(Into::into)
+            .into();
+        let (_cancel, cancelled) = watch::channel(());
+        let captured = crate::Captured::start();
+        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
+        let started = start_server(
+            servers.pop().unwrap(),
+            Arc::from([]),
+            cancelled,
+            &ToolForm::bash("oxmcp-tool"),
+            paths,
+        )
+        .await
+        .unwrap();
+        assert!(started.status.outcome.is_err());
+        assert_eq!(captured.lines().len(), 1, "{:?}", captured.lines());
     }
 }

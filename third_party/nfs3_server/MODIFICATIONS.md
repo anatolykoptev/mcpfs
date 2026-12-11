@@ -14,3 +14,5 @@ Source is the [crates.io release](https://crates.io/crates/nfs3_server/0.11.1), 
 - Removed dead commented-out code from the READDIRPLUS and filesystem utility implementations.
 - Connection deadline tests use Tokio's virtual clock.
 - `NfsReadFileSystem::scope_request` wraps the handling of every NFS call (not MOUNT or portmap), so an adapter can give all the steps of one call, such as the parent `getattr`, the `lookup` and the child `getattr` of a LOOKUP, one catalog snapshot. The default runs the call unchanged; `ReadOnlyAdapter` forwards it.
+
+Published to crates.io as `oxmcp-nfs3-server` (library name `nfs3_server`) so that `cargo install oxmcp` works on macOS. Original project: https://github.com/Vaiz/nfs3.

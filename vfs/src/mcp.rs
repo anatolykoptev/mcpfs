@@ -115,10 +115,6 @@ impl Source {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the persistent catalog cache wires replay in #27")
-    )]
     pub(crate) fn replay(recording: Recording) -> Self {
         Self {
             client: None,
@@ -126,13 +122,6 @@ impl Source {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the persistent catalog cache wires recording in #27"
-        )
-    )]
     pub(crate) fn recording(&self) -> Recording {
         self.recording.lock().unwrap().clone()
     }
@@ -141,18 +130,18 @@ impl Source {
         self.recording.lock().unwrap().capabilities.clone()
     }
 
-    fn record(&self, method: &str, directory: Option<&str>, answers: &[Value]) {
+    fn record(&self, method: &str, directory: Option<&str>, answers: Vec<Value>) {
         let mut recording = self.recording.lock().unwrap();
         match recording
             .pages
             .iter_mut()
             .find(|page| page.method == method && page.directory.as_deref() == directory)
         {
-            Some(page) => page.answers.extend_from_slice(answers),
+            Some(page) => page.answers.extend(answers),
             None => recording.pages.push(Page {
                 method: method.to_owned(),
                 directory: directory.map(str::to_owned),
-                answers: answers.to_vec(),
+                answers,
             }),
         }
     }
@@ -845,6 +834,28 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for StartupTransport<T> {
     }
 }
 
+fn admit_page(
+    budget: &CatalogBudget,
+    method: &str,
+    admitted: usize,
+    batch: &[Value],
+    cursor: Option<&Value>,
+) -> Result<Option<String>> {
+    ensure!(
+        admitted.saturating_add(batch.len()) <= 100_000,
+        "{method} exceeds 100,000 entries"
+    );
+    let next = match cursor {
+        Some(Value::String(cursor)) => Some(cursor.clone()),
+        None | Some(Value::Null) => None,
+        Some(_) => bail!("{method} returned a non-string nextCursor"),
+    };
+    budget
+        .charge_page(batch, next.as_ref())
+        .with_context(|| format!("admitting {method} page"))?;
+    Ok(next)
+}
+
 async fn list(
     source: &Source,
     method: &str,
@@ -872,7 +883,7 @@ async fn list(
                 Err(rmcp::service::ServiceError::McpError(e))
                     if first && e.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND =>
                 {
-                    source.record(method, directory, &[]);
+                    source.record(method, directory, Vec::new());
                     return Ok(entries);
                 }
                 result => serde_json::to_value(result?)?,
@@ -909,18 +920,13 @@ async fn list(
         let Some(Value::Array(mut batch)) = page.get_mut(field).map(Value::take) else {
             bail!("{method} omitted {field}");
         };
-        ensure!(
-            entries.len().saturating_add(batch.len()) <= 100_000,
-            "{method} exceeds 100,000 entries"
-        );
-        let next = match page.get_mut("nextCursor").map(Value::take) {
-            Some(Value::String(cursor)) => Some(cursor),
-            None | Some(Value::Null) => None,
-            Some(_) => bail!("{method} returned a non-string nextCursor"),
-        };
-        budget
-            .charge_page(&batch, next.as_ref())
-            .with_context(|| format!("admitting {method} page"))?;
+        let next = admit_page(
+            budget,
+            method,
+            entries.len(),
+            &batch,
+            page.get("nextCursor"),
+        )?;
         // Keep only what was admitted (entries and cursor), never page-level
         // metadata, so the retained copy stays inside the catalog budget.
         let mut admitted = serde_json::Map::new();
@@ -928,7 +934,7 @@ async fn list(
         if let Some(next) = &next {
             admitted.insert("nextCursor".to_owned(), Value::String(next.clone()));
         }
-        source.record(method, directory, &[Value::Object(admitted)]);
+        source.record(method, directory, vec![Value::Object(admitted)]);
         entries.append(&mut batch);
         let Some(next) = next else {
             return Ok(entries);
@@ -967,18 +973,13 @@ fn replay_list(
         let Some(Value::Array(batch)) = answer.get(field) else {
             bail!("{method} omitted {field}");
         };
-        ensure!(
-            entries.len().saturating_add(batch.len()) <= 100_000,
-            "{method} exceeds 100,000 entries"
-        );
-        let next = match answer.get("nextCursor") {
-            Some(Value::String(cursor)) => Some(cursor),
-            None | Some(Value::Null) => None,
-            Some(_) => bail!("{method} returned a non-string nextCursor"),
-        };
-        budget
-            .charge_page(batch, next)
-            .with_context(|| format!("admitting {method} page"))?;
+        admit_page(
+            budget,
+            method,
+            entries.len(),
+            batch,
+            answer.get("nextCursor"),
+        )?;
         entries.extend(batch.iter().cloned());
     }
     Ok(entries)
@@ -2028,6 +2029,100 @@ mod tests {
             "skills/list returned a non-string nextCursor"
         );
         service.cancel().await.unwrap();
+    }
+
+    // Mutation: delete the non-string arm of admit_page and this test goes red
+    // by assertion, because the page is accepted.
+    #[tokio::test]
+    async fn live_and_replayed_listings_refuse_the_same_pages_with_the_same_text() {
+        let command = server_command("--invalid-skills-cursor");
+        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let source = Source::live(service.peer().clone()).unwrap();
+        let live = list(
+            &source,
+            LIST_SKILLS,
+            "skills",
+            None,
+            &CatalogBudget::default(),
+        )
+        .await
+        .err();
+        service.cancel().await.unwrap();
+
+        let replay = list(
+            &Source::replay(Recording {
+                capabilities: Capabilities {
+                    resources: false,
+                    tools: false,
+                    skills: None,
+                },
+                pages: vec![Page {
+                    method: LIST_SKILLS.to_owned(),
+                    directory: None,
+                    answers: vec![json!({
+                        "skills": [{"uri": "skill://org/demo/ref"}],
+                        "nextCursor": 2,
+                    })],
+                }],
+            }),
+            LIST_SKILLS,
+            "skills",
+            None,
+            &CatalogBudget::default(),
+        )
+        .await
+        .err();
+
+        assert!(
+            live.is_some() && replay.is_some(),
+            "a non-string nextCursor must be refused by both paths"
+        );
+        assert_eq!(
+            live.unwrap().to_string(),
+            "skills/list returned a non-string nextCursor"
+        );
+        assert_eq!(
+            replay.unwrap().to_string(),
+            "skills/list returned a non-string nextCursor"
+        );
+
+        // The fixture server never answers a page this large, so the over-cap
+        // page is refused by the shared admission itself on the live side.
+        let batch: Vec<Value> = (0..=100_000).map(|name| json!({"name": name})).collect();
+        let direct = admit_page(&CatalogBudget::default(), LIST_SKILLS, 0, &batch, None).err();
+        let over_cap = list(
+            &Source::replay(Recording {
+                capabilities: Capabilities {
+                    resources: false,
+                    tools: false,
+                    skills: None,
+                },
+                pages: vec![Page {
+                    method: LIST_SKILLS.to_owned(),
+                    directory: None,
+                    answers: vec![json!({"skills": batch})],
+                }],
+            }),
+            LIST_SKILLS,
+            "skills",
+            None,
+            &CatalogBudget::default(),
+        )
+        .await
+        .err();
+
+        assert!(
+            direct.is_some() && over_cap.is_some(),
+            "a page past 100,000 entries must be refused"
+        );
+        assert_eq!(
+            direct.unwrap().to_string(),
+            "skills/list exceeds 100,000 entries"
+        );
+        assert_eq!(
+            over_cap.unwrap().to_string(),
+            "skills/list exceeds 100,000 entries"
+        );
     }
 
     #[tokio::test]

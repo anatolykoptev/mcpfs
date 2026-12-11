@@ -109,6 +109,165 @@ jobs:
           gh release upload "$TAG" "dist/${name}.tar.gz" "dist/${name}.tar.gz.sha256" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
+  # Publishes the crates and the npm wrapper once every release archive is uploaded (the npm
+  # package downloads them on install). Trusted Publishing on both registries: a short-lived
+  # OIDC credential, no registry token stored in GitHub. The trusted publisher on crates.io and
+  # npmjs.com names this workflow file (release-build.yml) and the `release` environment.
+  publish-registries:
+    name: Publish to crates.io and npm
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write      # OIDC token for crates.io and npm Trusted Publishing
+    concurrency:
+      group: publish-registries
+      cancel-in-progress: false
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Derive the version from the tag
+        run: |
+          printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            || { echo "tag $TAG is not vX.Y.Z" >&2; exit 1; }
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Checkout the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0       # tags and history for the fork version gate
+
+      # The tag is the single source of the version; both manifests must already carry it
+      # (release-please bumps them in the release PR).
+      - name: Check the manifests carry the tag's version
+        run: |
+          cargo_v=$(python3 -I -c 'import tomllib;print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          npm_v=$(python3 -I -c 'import json;print(json.load(open("npm/package.json"))["version"])')
+          test "$cargo_v" = "$VERSION" || { echo "Cargo.toml $cargo_v != tag $VERSION" >&2; exit 1; }
+          test "$npm_v" = "$VERSION" || { echo "npm/package.json $npm_v != tag $VERSION" >&2; exit 1; }
+          for dep in oxmcp-ioctl oxmcp-tool oxmcp-vfs; do
+            grep -Eq "^$dep = \{ path = \"[^\"]*\", version = \"$VERSION\" \}" Cargo.toml \
+              || { echo "$dep dependency version != $VERSION" >&2; exit 1; }
+          done
+
+      # The fork has its own version and is published first. If its files changed since the
+      # previous release, that version must have moved; otherwise the registry would keep the
+      # old code under it. (Whether consumers accept the version is checked by cargo itself.)
+      - name: Check the fork's version moves with its source
+        run: |
+          prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null) || prev=
+          if [ -z "$prev" ]; then echo "no previous release tag, nothing to compare"; exit 0; fi
+          if git diff --quiet "$prev" HEAD -- third_party/nfs3_server; then
+            echo "third_party/nfs3_server is unchanged since $prev"; exit 0
+          fi
+          fork_v() {
+            python3 -I -c 'import sys,tomllib;print(tomllib.loads(sys.stdin.read())["package"]["version"])'
+          }
+          if ! old_manifest=$(git show "$prev:third_party/nfs3_server/Cargo.toml" 2>/dev/null); then
+            echo "the fork is new since $prev"; exit 0
+          fi
+          old_v=$(printf '%s\n' "$old_manifest" | fork_v)
+          new_v=$(fork_v < third_party/nfs3_server/Cargo.toml)
+          if [ "$old_v" = "$new_v" ]; then
+            echo "third_party/nfs3_server changed since $prev but oxmcp-nfs3-server is still $new_v: bump oxmcp-nfs3-server version" >&2
+            exit 1
+          fi
+          echo "oxmcp-nfs3-server $old_v -> $new_v since $prev"
+
+      - name: Install Rust 1.100.1
+        # dtolnay/rust-toolchain has no release tags beyond v1; pinned to master head 2026-11-15.
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev
+
+      - name: Authenticate to crates.io
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      # Dependency order. A crate already on the registry at this version (a re-run) is skipped.
+      # The lookup is tri-state: 200 published, 404 absent, anything else (429, 5xx, network) is
+      # retried and then fails the job, so an outage never reads as "absent".
+      - name: Publish crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: |
+          crate_state() {
+            for attempt in 1 2 3 4 5; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -A 'oxmcp-release-ci' \
+                "https://crates.io/api/v1/crates/$1/$2") || code=000
+              case "$code" in
+                200) echo published; return 0 ;;
+                404) echo absent; return 0 ;;
+              esac
+              echo "crates.io lookup of $1 $2 returned HTTP $code (attempt $attempt of 5)" >&2
+              sleep $((attempt * 10))
+            done
+            echo "crates.io lookup of $1 $2 kept failing; not guessing whether it is published" >&2
+            return 1
+          }
+          publish() {
+            name=$1; version=$2; shift 2
+            state=$(crate_state "$name" "$version")
+            if [ "$state" = published ]; then
+              echo "$name $version is already on crates.io, skipping"
+              return 0
+            fi
+            "$@"
+          }
+
+          nfs3_v=$(python3 -I -c 'import tomllib;print(tomllib.load(open("third_party/nfs3_server/Cargo.toml","rb"))["package"]["version"])')
+          nfs3_state=$(crate_state oxmcp-nfs3-server "$nfs3_v")
+          if [ "$nfs3_state" = published ]; then
+            echo "oxmcp-nfs3-server $nfs3_v is already on crates.io, skipping"
+          else
+            cargo publish --locked --manifest-path third_party/nfs3_server/Cargo.toml
+          fi
+          for crate in oxmcp-vfs oxmcp-ioctl oxmcp-tool oxmcp; do
+            publish "$crate" "$VERSION" cargo publish --locked -p "$crate"
+          done
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      # Trusted Publishing needs npm 11.5.1 or newer.
+      - name: Check npm supports Trusted Publishing
+        run: |
+          npm --version
+          node -e 'const [a,b,c]=process.argv[1].split(".").map(Number);process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$(npm --version)"
+
+      # Tri-state like the crates: exit 0 with the version is published, E404 (or an empty answer)
+      # is absent, any other failure is retried and then fails the job.
+      - name: Publish to npm
+        working-directory: npm
+        run: |
+          state=
+          for attempt in 1 2 3 4 5; do
+            if out=$(npm view "oxmcp@$VERSION" version 2>"$RUNNER_TEMP/npm-view.err"); then
+              if [ "$out" = "$VERSION" ]; then state=published; else state=absent; fi
+              break
+            fi
+            if grep -q 'E404' "$RUNNER_TEMP/npm-view.err"; then state=absent; break; fi
+            echo "npm view oxmcp@$VERSION failed (attempt $attempt of 5):" >&2
+            tail -n 3 "$RUNNER_TEMP/npm-view.err" >&2
+            sleep $((attempt * 10))
+          done
+          [ -n "$state" ] || { echo "npm lookup of oxmcp@$VERSION kept failing; not guessing whether it is published" >&2; exit 1; }
+          if [ "$state" = published ]; then
+            echo "oxmcp@$VERSION is already on npm, skipping"
+          else
+            npm publish --access public
+          fi
+
   # Points the Homebrew tap at the release the matrix just published. Runs only when every
   # build job succeeded, so the tap never names a release with a missing tarball.
   bump-formula:

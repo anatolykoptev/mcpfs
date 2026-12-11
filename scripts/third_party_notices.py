@@ -79,7 +79,8 @@ def main(src, out, target):
                   f"License: {p.get('license') or p.get('license_file') or 'not declared'}"]
         if p.get("repository"):
             lines.append(f"Repository: {p['repository']}")
-        if p["name"] == "nfs3_server" and p["source"] is None:
+        # The fork is published as oxmcp-nfs3-server (its lib is still nfs3_server): match its path.
+        if p["source"] is None and root.replace("\\", "/").endswith("/third_party/nfs3_server"):
             lines.append("Modified copy in third_party/nfs3_server; see its MODIFICATIONS.md for changes.")
         if not files and (p.get("license") or "").startswith("GPL-3.0"):
             lines.append("The crate package ships no license file. Full license text: LICENSE-GPL-3.0.txt.")

@@ -316,40 +316,58 @@ fn print_matches<'a>(
     Ok(true)
 }
 
+fn parse_row(text: &str) -> Result<(String, String, String)> {
+    let values: Vec<Value> =
+        serde_json::from_str(text).context("invalid mounted search catalog")?;
+    let mut fields = Vec::with_capacity(values.len());
+    for value in values {
+        fields.push(
+            value
+                .as_str()
+                .context("invalid mounted search catalog")?
+                .to_owned(),
+        );
+    }
+    let mut fields = fields.into_iter();
+    match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(path), Some(searchable), None, None) => Ok((path, searchable, String::new())),
+        (Some(path), Some(searchable), Some(summary), None) => Ok((path, searchable, summary)),
+        _ => bail!("invalid mounted search catalog"),
+    }
+}
+
 pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
-    run_with(
-        args,
-        BufWriter::new(io::stdout().lock()),
-        |scopes, terms, out| {
-            let mut catalog =
-                BufReader::new(File::open(script).context("opening mounted search script")?);
-            let mut line = String::new();
-            let mut rows = Vec::new();
-            while catalog.read_line(&mut line)? != 0 {
-                if line.starts_with(ROW) {
-                    let (path, searchable, summary): (String, String, String) =
-                        serde_json::from_str(&line[1..])
-                            .context("invalid mounted search catalog")?;
-                    let namespace = path.split('/').next().unwrap_or_default().to_owned();
-                    rows.push((namespace, path, searchable, summary));
-                }
-                line.clear();
+    run_script(script, args, BufWriter::new(io::stdout().lock()))
+}
+
+fn run_script(script: &Path, args: &[OsString], out: impl Write) -> Result<bool> {
+    run_with(args, out, |scopes, terms, out| {
+        let mut catalog =
+            BufReader::new(File::open(script).context("opening mounted search script")?);
+        let mut line = String::new();
+        let mut rows = Vec::new();
+        while catalog.read_line(&mut line)? != 0 {
+            if line.starts_with(ROW) {
+                let (path, searchable, summary) = parse_row(&line[1..])?;
+                let namespace = path.split('/').next().unwrap_or_default().to_owned();
+                rows.push((namespace, path, searchable, summary));
             }
-            print_matches(
-                scopes,
-                terms,
-                rows.iter().map(|(namespace, path, searchable, summary)| {
-                    (
-                        namespace.as_str(),
-                        path.as_str(),
-                        searchable.as_str(),
-                        summary.as_str(),
-                    )
-                }),
-                out,
-            )
-        },
-    )
+            line.clear();
+        }
+        print_matches(
+            scopes,
+            terms,
+            rows.iter().map(|(namespace, path, searchable, summary)| {
+                (
+                    namespace.as_str(),
+                    path.as_str(),
+                    searchable.as_str(),
+                    summary.as_str(),
+                )
+            }),
+            out,
+        )
+    })
 }
 
 /// Run the search CLI over a mounted executable's descriptor index.
@@ -477,6 +495,41 @@ mod tests {
         let mut out = Vec::new();
         assert!(run_index(&index, &["--tools".into()], &mut out).unwrap());
         assert_eq!(String::from_utf8(out).unwrap(), "tools/beta\n");
+    }
+
+    #[test]
+    fn search_catalog_rows_accept_the_two_and_three_field_shapes() {
+        // Through the mounted search command (`run_script`), not `parse_row`: an
+        // older host writes two-field rows and the command must still list them.
+        let search = |catalog: &str, args: &[OsString]| {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("search");
+            std::fs::write(&script, catalog).unwrap();
+            let mut out = Vec::new();
+            run_script(&script, args, &mut out).map(|_| String::from_utf8(out).unwrap())
+        };
+        let catalog = concat!(
+            "#!/bin/sh\n",
+            "#[\"tools/old\",\"old tool\"]\n",
+            "#[\"tools/new\",\"new tool\",\"A summary\"]\n",
+        );
+        assert_eq!(
+            search(catalog, &[]).unwrap(),
+            "tools/new\tA summary\ntools/old\n"
+        );
+        assert_eq!(search(catalog, &["old".into()]).unwrap(), "tools/old\n");
+        for row in [
+            r#"["only"]"#,
+            r#"["a","b","c","d"]"#,
+            r#"["a","b",1]"#,
+            "[not json",
+        ] {
+            let error = search(&format!("#{row}\n"), &[]).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid mounted search catalog"),
+                "{row}: {error}"
+            );
+        }
     }
 
     #[test]

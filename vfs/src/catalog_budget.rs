@@ -9,7 +9,10 @@ const MAX_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 
 /// Cumulative discovery and projection allowance, shared by every server in a mount.
 #[derive(Clone)]
-pub(crate) struct CatalogBudget(Arc<Mutex<usize>>);
+pub(crate) struct CatalogBudget {
+    pool: Arc<Mutex<usize>>,
+    ledger: Arc<Mutex<usize>>,
+}
 
 impl Default for CatalogBudget {
     fn default() -> Self {
@@ -19,19 +22,48 @@ impl Default for CatalogBudget {
 
 impl CatalogBudget {
     pub(crate) fn with_limit(limit: usize) -> Self {
-        Self(Arc::new(Mutex::new(limit)))
+        Self {
+            pool: Arc::new(Mutex::new(limit)),
+            ledger: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    pub(crate) fn child(&self) -> Self {
+        Self {
+            pool: Arc::clone(&self.pool),
+            ledger: Arc::new(Mutex::new(0)),
+        }
     }
 
     pub(crate) fn remaining(&self) -> usize {
-        *self.0.lock().unwrap()
+        *self.pool.lock().unwrap()
     }
 
     pub(crate) fn charge(&self, bytes: usize) -> Result<()> {
-        let mut remaining = self.0.lock().unwrap();
-        *remaining = remaining
+        let mut pool = self.pool.lock().unwrap();
+        *pool = pool
+            .checked_sub(bytes)
+            .context("catalog exceeds mount byte limit")?;
+        let mut ledger = self.ledger.lock().unwrap();
+        *ledger = ledger.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Charge the shared pool for bytes the mount keeps whatever happens to any one
+    /// server (a shared launcher image): they are never in a refundable ledger.
+    pub(crate) fn charge_fixed(&self, bytes: usize) -> Result<()> {
+        let mut pool = self.pool.lock().unwrap();
+        *pool = pool
             .checked_sub(bytes)
             .context("catalog exceeds mount byte limit")?;
         Ok(())
+    }
+
+    pub(crate) fn refund(&self) {
+        let mut pool = self.pool.lock().unwrap();
+        let mut ledger = self.ledger.lock().unwrap();
+        *pool = pool.saturating_add(*ledger);
+        *ledger = 0;
     }
 
     /// Account for the decoded entries and both retained copies of a next cursor
@@ -94,6 +126,31 @@ mod tests {
         other.charge(8).unwrap();
         assert_eq!(budget.remaining(), 0);
         assert!(budget.charge(1).is_err());
+    }
+
+    #[test]
+    fn refunding_a_failed_discovery_returns_only_its_own_charges() {
+        let budget = CatalogBudget::with_limit(100);
+        let a = budget.child();
+        let b = budget.child();
+        a.charge(60).unwrap();
+        b.charge(30).unwrap();
+        a.refund();
+        assert_eq!(budget.remaining(), 70);
+        a.refund();
+        assert_eq!(budget.remaining(), 70);
+        b.charge(70).unwrap();
+        assert_eq!(budget.remaining(), 0);
+    }
+
+    #[test]
+    fn a_fixed_charge_survives_a_refund() {
+        let budget = CatalogBudget::with_limit(100);
+        let a = budget.child();
+        a.charge_fixed(40).unwrap();
+        a.charge(10).unwrap();
+        a.refund();
+        assert_eq!(budget.remaining(), 60);
     }
 
     #[test]

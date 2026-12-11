@@ -905,16 +905,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nfs3_server"
-version = "0.11.1"
-dependencies = [
- "anyhow",
- "nfs3_types",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "nfs3_types"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1017,14 +1007,14 @@ dependencies = [
 
 [[package]]
 name = "oxmcp"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "fuser",
  "libc",
- "nfs3_server",
  "nix 0.29.0",
  "oxmcp-ioctl",
+ "oxmcp-nfs3-server",
  "oxmcp-tool",
  "oxmcp-vfs",
  "serde_json",
@@ -1037,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-ioctl"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1050,8 +1040,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxmcp-nfs3-server"
+version = "0.11.2"
+dependencies = [
+ "anyhow",
+ "nfs3_types",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "oxmcp-tool"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "oxmcp-ioctl",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-vfs"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "oxmcp-virtiofs"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "anyhow",
  "fuse-backend-rs",

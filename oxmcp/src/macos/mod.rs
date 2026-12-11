@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use nfs3_server::stream::NfsStreamServer;
-use oxmcp_vfs::{MountOptions, OpenLimits, Vfs, parse_mount};
+use oxmcp_vfs::{MountOptions, OpenLimits, Vfs, apply_default_cache_dir, parse_mount};
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
@@ -74,14 +74,18 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 }
 
 async fn mount(args: &[OsString]) -> Result<()> {
-    let (path, servers, request_timeout) = parse_mount(args)?;
+    let (path, mut servers, request_timeout) = parse_mount(args)?;
+    apply_default_cache_dir(&mut servers);
     let mut signals = Signals::install().context("installing signal handlers")?;
     let helper = std::env::current_exe()?
         .canonicalize()?
         .with_file_name("oxmcp-tool");
-    let metadata = helper
-        .metadata()
-        .with_context(|| format!("locating {}", helper.display()))?;
+    let metadata = helper.metadata().with_context(|| {
+        format!(
+            "locating {} (install it with `cargo install oxmcp-tool` or keep it next to oxmcp)",
+            helper.display()
+        )
+    })?;
     ensure!(
         metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
         "{} is not executable",

@@ -5,12 +5,16 @@ name = "oxmcp-ioctl"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../README.md"
 description = "Tool invocation bridge shared by the oxmcp adapters"
 
 [dependencies]
 anyhow.workspace = true
-oxmcp-vfs = { path = "../vfs" }
+oxmcp-vfs.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
