@@ -1137,7 +1137,7 @@ mod tests {
         sessions.shutdown().await.unwrap();
     }
 
-    fn cached_fixture_args(
+    pub(crate) fn cached_fixture_args(
         cache: &std::path::Path,
         marker: &std::path::Path,
         extra: &str,
@@ -1230,6 +1230,98 @@ mod tests {
         let view = vfs.view();
         assert_eq!(listing(&view, ROOT), [".", "..", "search", "status"]);
         sessions.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    fn write_token(path: &std::path::Path, token: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, token).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // An HTTP fixture that answers 401 unless the request carries the token now in `required`.
+    #[cfg(unix)]
+    async fn auth_fixture(required: &std::path::Path) -> (tokio::process::Child, String) {
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let mut server = tokio::process::Command::new("python3")
+            .arg(fixture)
+            .args(["--http", "--require-token-file"])
+            .arg(required)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        let port = lines.next_line().await.unwrap().expect("a port line");
+        (server, format!("http://127.0.0.1:{port}/mcp"))
+    }
+
+    #[cfg(unix)]
+    fn http_cached_args(
+        cache: &std::path::Path,
+        token: &std::path::Path,
+        uri: &str,
+    ) -> Vec<std::ffi::OsString> {
+        [
+            OsStr::new("--cache-dir"),
+            cache.as_os_str(),
+            OsStr::new("/mount"),
+            OsStr::new("--server"),
+            OsStr::new("api"),
+            OsStr::new(uri),
+            OsStr::new("--bearer-token-file"),
+            token.as_os_str(),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect()
+    }
+
+    #[cfg(unix)]
+    async fn mounted_tools(args: &[std::ffi::OsString]) -> bool {
+        let (_, servers, _) = parse_mount(args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
+            .await
+            .expect("a failed server must not fail the mount");
+        let view = vfs.view();
+        let mounted = listing(&view, ROOT).contains(&"tools".to_owned());
+        sessions.shutdown().await.unwrap();
+        mounted
+    }
+
+    // The catalog a credential recorded is not replayed for another credential.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_different_credential_misses_the_catalog_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        write_token(&required, "first-token");
+        write_token(&first, "first-token");
+        write_token(&second, "second-token");
+        let (mut server, uri) = auth_fixture(&required).await;
+        assert!(mounted_tools(&http_cached_args(&cache, &first, &uri)).await);
+        server.kill().await.unwrap();
+        assert!(mounted_tools(&http_cached_args(&cache, &first, &uri)).await);
+        assert!(!mounted_tools(&http_cached_args(&cache, &second, &uri)).await);
+    }
+
+    // A server that rejects the credential is not answered from the cache.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rejected_credential_is_not_answered_from_the_catalog_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let token = dir.path().join("token");
+        write_token(&required, "first-token");
+        write_token(&token, "first-token");
+        let (_server, uri) = auth_fixture(&required).await;
+        let args = http_cached_args(&cache, &token, &uri);
+        assert!(mounted_tools(&args).await);
+        write_token(&required, "rotated-token");
+        assert!(!mounted_tools(&args).await);
     }
 
     #[tokio::test]

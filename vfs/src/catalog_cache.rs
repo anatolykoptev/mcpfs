@@ -43,7 +43,14 @@ fn hash_os_str(hash: &mut Sha256, s: &OsStr) {
     hash_part(hash, &bytes);
 }
 
-pub(crate) fn key(uri: &str, command: &[OsString], cwd: Option<&Path>) -> Key {
+/// `credential` is the SHA-256 digest of the bearer token the server is sent, `None` when it is
+/// sent none: a catalog recorded with one credential is never replayed for another.
+pub(crate) fn key(
+    uri: &str,
+    command: &[OsString],
+    cwd: Option<&Path>,
+    credential: Option<&[u8]>,
+) -> Key {
     let mut hash = Sha256::new();
     hash_part(&mut hash, FORMAT.to_string().as_bytes());
     hash_part(&mut hash, uri.as_bytes());
@@ -55,6 +62,10 @@ pub(crate) fn key(uri: &str, command: &[OsString], cwd: Option<&Path>) -> Key {
     }
     if let Some(cwd) = cwd {
         hash_os_str(&mut hash, cwd.as_os_str());
+    }
+    match credential {
+        Some(digest) => hash_part(&mut hash, digest),
+        None => hash_part(&mut hash, b""),
     }
     Key(format!("{:x}", hash.finalize()))
 }
@@ -203,7 +214,7 @@ mod tests {
     #[test]
     fn store_then_load_returns_an_equal_recording() {
         let dir = tempfile::tempdir().unwrap();
-        let key = key("stdio://", &[OsString::from("server")], None);
+        let key = key("stdio://", &[OsString::from("server")], None, None);
         store(dir.path(), &key, &recording()).unwrap();
         assert_eq!(
             load(dir.path(), &key).map(|r| stored(&r)),
@@ -214,7 +225,7 @@ mod tests {
     #[test]
     fn no_temp_file_is_left_in_the_directory_after_a_store() {
         let dir = tempfile::tempdir().unwrap();
-        let key = key("stdio://", &[OsString::from("server")], None);
+        let key = key("stdio://", &[OsString::from("server")], None, None);
         store(dir.path(), &key, &recording()).unwrap();
         let entries: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
@@ -226,17 +237,23 @@ mod tests {
     #[test]
     fn a_changed_uri_argument_or_cwd_gives_a_different_key() {
         let command = [OsString::from("server"), OsString::from("--modern")];
-        let base = key("stdio://", &command, Some(Path::new("/srv")));
+        let base = key("stdio://", &command, Some(Path::new("/srv")), None);
         assert_ne!(
             base,
-            key("https://example.test", &command, Some(Path::new("/srv")))
+            key(
+                "https://example.test",
+                &command,
+                Some(Path::new("/srv")),
+                None
+            )
         );
         assert_ne!(
             base,
             key(
                 "stdio://",
                 &[OsString::from("server")],
-                Some(Path::new("/srv"))
+                Some(Path::new("/srv")),
+                None,
             )
         );
         assert_ne!(
@@ -244,10 +261,14 @@ mod tests {
             key(
                 "stdio://",
                 &[OsString::from("server"), OsString::from("--old")],
-                Some(Path::new("/srv"))
+                Some(Path::new("/srv")),
+                None,
             )
         );
-        assert_ne!(base, key("stdio://", &command, Some(Path::new("/other"))));
+        assert_ne!(
+            base,
+            key("stdio://", &command, Some(Path::new("/other")), None)
+        );
     }
 
     // Mutation: drop the argument count in `key` -> this test goes RED.
@@ -257,11 +278,13 @@ mod tests {
             "stdio://",
             &[OsString::from("server"), OsString::from("/srv")],
             None,
+            None,
         );
         let cwd = key(
             "stdio://",
             &[OsString::from("server")],
             Some(Path::new("/srv")),
+            None,
         );
         assert_ne!(argument, cwd);
     }
@@ -289,10 +312,12 @@ mod tests {
             "stdio://",
             &[OsString::from("a"), OsString::from("bc")],
             None,
+            None,
         );
         let right = key(
             "stdio://",
             &[OsString::from("ab"), OsString::from("c")],
+            None,
             None,
         );
         assert_ne!(left, right);
@@ -301,7 +326,7 @@ mod tests {
     #[test]
     fn a_corrupt_file_a_wrong_format_and_an_oversize_file_load_as_none() {
         let dir = tempfile::tempdir().unwrap();
-        let key = key("stdio://", &[], None);
+        let key = key("stdio://", &[], None, None);
         let path = file_path(dir.path(), &key);
         fs::write(&path, b"not json").unwrap();
         assert!(load(dir.path(), &key).is_none());
@@ -318,7 +343,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let nested = dir.path().join("catalog");
-        let key = key("stdio://", &[], None);
+        let key = key("stdio://", &[], None, None);
         store(&nested, &key, &recording()).unwrap();
         let dir_mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
         let file_mode = fs::metadata(file_path(&nested, &key))

@@ -24,7 +24,7 @@ use rmcp::service::{
     serve_client_with_lifecycle_and_ct,
 };
 use rmcp::transport::{
-    StreamableHttpClientTransport, Transport,
+    DynamicTransportError, StreamableHttpClientTransport, Transport,
     streamable_http_client::StreamableHttpClientTransportConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -440,6 +440,40 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
             }
         }
     }
+}
+
+/// Whether the server refused the credential (HTTP 401 or 403) while connecting or discovering.
+pub(crate) fn credential_refused(error: &anyhow::Error) -> bool {
+    fn transport<'a>(
+        cause: &'a (dyn std::error::Error + 'static),
+    ) -> Option<&'a DynamicTransportError> {
+        if let Some(error) = cause.downcast_ref::<DynamicTransportError>() {
+            return Some(error);
+        }
+        match cause.downcast_ref::<ClientInitializeError>()? {
+            ClientInitializeError::TransportError { error, .. } => Some(error),
+            ClientInitializeError::LegacyFallbackFailed { fallback, .. } => match &**fallback {
+                ClientInitializeError::TransportError { error, .. } => Some(error),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    error.chain().any(|cause| {
+        let Some(error) = cause.downcast_ref::<ServiceError>().map_or_else(
+            || transport(cause),
+            |error| match error {
+                ServiceError::TransportSend(error) => Some(error),
+                _ => None,
+            },
+        ) else {
+            return false;
+        };
+        error
+            .error
+            .downcast_ref::<crate::http::HttpError>()
+            .is_some_and(crate::http::credential_refused)
+    })
 }
 
 /// Connect to a URI or an explicitly supplied local stdio command.

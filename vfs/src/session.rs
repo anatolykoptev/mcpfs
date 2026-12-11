@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -240,15 +241,37 @@ impl Server {
         Ok(server)
     }
 
-    // No cache directory (the library default) or no readable working directory:
-    // the server mounts without a cache.
-    fn cache(&self) -> Option<Cache> {
+    // No cache directory (the library default), no readable working directory, or a
+    // credential with no stable value (a helper command's output): the server mounts
+    // without a cache. `token` is what `bearer_token` resolved.
+    fn cache(&self, token: Option<&str>) -> Option<Cache> {
         let dir = self.cache_dir.clone()?;
         let cwd = std::env::current_dir().ok()?;
+        let credential = if self.token_command.is_some() {
+            return None;
+        } else if let Some(read) = self.token_file_digest() {
+            Some(read.ok()?)
+        } else {
+            token.map(|token| Sha256::digest(token.as_bytes()).to_vec())
+        };
         Some(Cache {
             dir,
-            key: catalog_cache::key(&self.uri, &self.command, Some(&cwd)),
+            key: catalog_cache::key(&self.uri, &self.command, Some(&cwd), credential.as_deref()),
         })
+    }
+
+    #[cfg(unix)]
+    fn token_file_digest(&self) -> Option<Result<Vec<u8>>> {
+        let file = self.token_file.as_ref()?;
+        Some(
+            file.read()
+                .map(|token| Sha256::digest(token.as_bytes()).to_vec()),
+        )
+    }
+
+    #[cfg(not(unix))]
+    fn token_file_digest(&self) -> Option<Result<Vec<u8>>> {
+        None
     }
 
     fn has_token_file(&self) -> bool {
@@ -677,10 +700,16 @@ async fn start_server(
     let naming = paths.naming();
     let name = server.name.clone();
     let label = name.clone().unwrap_or_else(|| "MCP server".into());
-    let cache = server.cache();
+    let token = server.bearer_token();
+    let cache = token
+        .as_ref()
+        .ok()
+        .and_then(|token| server.cache(token.as_deref()));
     let replay = cache.as_ref().map(|_| paths.for_replay());
+    let live = paths.reservation();
     let (tree, service, outcome) = match connect_server(
         &mut server,
+        token,
         &token_envs,
         &mut cancelled,
         tools,
@@ -699,14 +728,17 @@ async fn start_server(
             (tree, Some(service), Ok(()))
         }
         Err(error) => {
+            let rejected = mcp::credential_refused(&error);
             let error = redact_endpoint(format!("{error:#}"), &server.uri);
             report(format_args!("{error}"));
-            bytes.refund();
+            live.release();
             let cached = cache
                 .as_ref()
+                .filter(|_| !rejected)
                 .and_then(|cache| catalog_cache::load(&cache.dir, &cache.key));
             let tree = match (replay, cached) {
                 (Some(paths), Some(recording)) => {
+                    let replayed = paths.reservation();
                     match mcp::catalog(
                         &mcp::Source::replay(recording),
                         &server.resources,
@@ -718,6 +750,7 @@ async fn start_server(
                     {
                         Ok(tree) => tree,
                         Err(replay_error) => {
+                            replayed.release();
                             report(format_args!(
                                 "catalog cache: could not replay the recording for {label}: {replay_error:#}"
                             ));
@@ -743,6 +776,7 @@ async fn start_server(
 
 async fn connect_server(
     server: &mut Server,
+    token: Result<Option<String>>,
     token_envs: &Arc<[String]>,
     cancelled: &mut watch::Receiver<()>,
     tools: &ToolForm,
@@ -753,9 +787,7 @@ async fn connect_server(
     server
         .check_token_file()
         .with_context(|| format!("connecting to {label}"))?;
-    let token = server
-        .bearer_token()
-        .with_context(|| format!("connecting to {label}"))?;
+    let token = token.with_context(|| format!("connecting to {label}"))?;
     server
         .check_bearer_transport(token.is_some())
         .with_context(|| format!("connecting to {label}"))?;
@@ -2293,5 +2325,51 @@ mod tests {
         tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
         let empty_cost = before - probe.remaining();
         assert_eq!(bytes.remaining(), before - empty_cost);
+    }
+
+    // Mutation: drop the `replayed.release()` call in `start_server` -> this goes RED.
+    #[tokio::test]
+    async fn a_discarded_replay_leaves_the_budgets_as_they_were() {
+        use crate::catalog_budget::CatalogBudget;
+        let cache = tempfile::tempdir().unwrap();
+        let marker = cache.path().join("fail");
+        let args = crate::tests::cached_fixture_args(cache.path(), &marker, "");
+        let (_cancel, cancelled) = watch::channel(());
+        let tools = ToolForm::bash("oxmcp-tool");
+        let start = |limit: usize| {
+            let (_, mut servers, _) = parse_mount(&args).unwrap();
+            let mut paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
+            paths.bytes = CatalogBudget::with_limit(limit);
+            (servers.pop().unwrap(), paths)
+        };
+        let (server, paths) = start(1 << 30);
+        let started = start_server(server, Arc::from([]), cancelled.clone(), &tools, paths)
+            .await
+            .unwrap();
+        started.status.outcome.as_ref().unwrap();
+        started.service.unwrap().cancel().await.unwrap();
+
+        // With the marker the live attempt fails at once and the replay is the only build:
+        // one byte less than it needs makes it fail part-way.
+        std::fs::write(&marker, b"").unwrap();
+        let (server, paths) = start(1 << 30);
+        let bytes = paths.bytes.clone();
+        let started = start_server(server, Arc::from([]), cancelled.clone(), &tools, paths)
+            .await
+            .unwrap();
+        assert!(started.status.outcome.is_err());
+        let limit = (1 << 30) - bytes.remaining() - 1;
+        let (server, paths) = start(limit);
+        let bytes = paths.bytes.clone();
+        let shared = paths.reservation();
+        let nodes = shared.remaining_nodes();
+        let started = start_server(server, Arc::from([]), cancelled, &tools, paths)
+            .await
+            .expect("the empty fallback must fit what the discarded replay released");
+        assert!(started.status.outcome.is_err());
+        let probe = CatalogBudget::with_limit(limit);
+        tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
+        assert_eq!(bytes.remaining(), probe.remaining());
+        assert_eq!(shared.remaining_nodes(), nodes);
     }
 }

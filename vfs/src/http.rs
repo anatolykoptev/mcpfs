@@ -28,7 +28,7 @@ use crate::credential::TokenSource;
 // Match the SDK's stdio frame and SSE event limits.
 pub(crate) const MAX_BODY: usize = 16 * 1024 * 1024;
 
-type HttpError = StreamableHttpError<reqwest::Error>;
+pub(crate) type HttpError = StreamableHttpError<reqwest::Error>;
 type PostResponse = StreamableHttpPostResponse;
 
 /// The bearer token a request carried. Response-derived diagnostics are scrubbed of it:
@@ -470,6 +470,23 @@ fn custom_headers(
         request = request.header(name, value);
     }
     Ok(request)
+}
+
+/// Whether the server refused the credential: HTTP 401 or 403, with or without a challenge.
+pub(crate) fn credential_refused(error: &HttpError) -> bool {
+    let refused =
+        |status: StatusCode| matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+    match error {
+        HttpError::AuthRequired(_) | HttpError::InsufficientScope(_) => true,
+        HttpError::Client(error) => error.status().is_some_and(refused),
+        // The wording `post` gives a non-success reply: "HTTP {status}", then an optional detail.
+        HttpError::UnexpectedServerResponse(text) => {
+            [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN]
+                .iter()
+                .any(|status| text.starts_with(&format!("HTTP {status}")))
+        }
+        _ => false,
+    }
 }
 
 fn check_auth_challenge(response: &Response, secret: &Secret) -> Result<(), HttpError> {
