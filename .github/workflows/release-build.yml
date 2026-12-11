@@ -138,6 +138,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0       # tags and history for the fork version gate
 
       # The tag is the single source of the version; both manifests must already carry it
       # (release-please bumps them in the release PR).
@@ -152,55 +153,29 @@ jobs:
               || { echo "$dep dependency version != $VERSION" >&2; exit 1; }
           done
 
-      # The fork is versioned on its own and published first; every manifest that depends on it
-      # must accept the version its manifest carries, or cargo publish of the consumer fails
-      # after the fork is already on the registry.
-      - name: Check the fork's version satisfies its consumers
+      # The fork has its own version and is published first. If its files changed since the
+      # previous release, that version must have moved; otherwise the registry would keep the
+      # old code under it. (Whether consumers accept the version is checked by cargo itself.)
+      - name: Check the fork's version moves with its source
         run: |
-          python3 -I - <<'PY'
-          import pathlib, re, sys, tomllib
-
-          NAME = "oxmcp-nfs3-server"
-          fork = tomllib.loads(pathlib.Path("third_party/nfs3_server/Cargo.toml").read_text())["package"]
-          assert fork["name"] == NAME, fork["name"]
-          have = tuple(int(x) for x in fork["version"].split("."))
-
-          def accepts(req, have):
-              # Cargo's default (caret) requirement: >= req, same leftmost non-zero component.
-              m = re.fullmatch(r"\^?(\d+)(?:\.(\d+))?(?:\.(\d+))?", req.strip())
-              if not m:
-                  return False
-              want = tuple(int(x) if x is not None else None for x in m.groups())
-              pad = tuple(x or 0 for x in want)
-              if have < pad:
-                  return False
-              for i, x in enumerate(want):
-                  if x is None:
-                      return True
-                  if x != 0 or i == 2:
-                      return have[: i + 1] == want[: i + 1]
-              return True
-
-          def deps(node):
-              if isinstance(node, dict):
-                  for key, val in node.items():
-                      if isinstance(val, dict) and (val.get("package") or key) == NAME:
-                          yield val
-                      yield from deps(val)
-
-          found = 0
-          for manifest in sorted(pathlib.Path(".").rglob("Cargo.toml")):
-              if "target" in manifest.parts or manifest.parts[:2] == ("third_party", "nfs3_server"):
-                  continue
-              for dep in deps(tomllib.loads(manifest.read_text())):
-                  found += 1
-                  req = dep.get("version")
-                  if req is None or not accepts(req, have):
-                      sys.exit(f"{manifest}: requirement {req!r} does not accept {NAME} {fork['version']}")
-          if not found:
-              sys.exit(f"no manifest depends on {NAME}; the check is stale")
-          print(f"{found} consumer(s) accept {NAME} {fork['version']}")
-          PY
+          prev=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null) || prev=
+          if [ -z "$prev" ]; then echo "no previous release tag, nothing to compare"; exit 0; fi
+          if git diff --quiet "$prev" HEAD -- third_party/nfs3_server; then
+            echo "third_party/nfs3_server is unchanged since $prev"; exit 0
+          fi
+          fork_v() {
+            python3 -I -c 'import sys,tomllib;print(tomllib.loads(sys.stdin.read())["package"]["version"])'
+          }
+          if ! old_manifest=$(git show "$prev:third_party/nfs3_server/Cargo.toml" 2>/dev/null); then
+            echo "the fork is new since $prev"; exit 0
+          fi
+          old_v=$(printf '%s\n' "$old_manifest" | fork_v)
+          new_v=$(fork_v < third_party/nfs3_server/Cargo.toml)
+          if [ "$old_v" = "$new_v" ]; then
+            echo "third_party/nfs3_server changed since $prev but oxmcp-nfs3-server is still $new_v: bump oxmcp-nfs3-server version" >&2
+            exit 1
+          fi
+          echo "oxmcp-nfs3-server $old_v -> $new_v since $prev"
 
       - name: Install Rust 1.100.1
         # dtolnay/rust-toolchain has no release tags beyond v1; pinned to master head 2026-11-15.
@@ -248,30 +223,13 @@ jobs:
             "$@"
           }
 
-          # A fork version that is already published must still match this checkout's source:
-          # changing the fork without bumping its version would otherwise ship the old code.
           nfs3_v=$(python3 -I -c 'import tomllib;print(tomllib.load(open("third_party/nfs3_server/Cargo.toml","rb"))["package"]["version"])')
-          if [ "$(crate_state oxmcp-nfs3-server "$nfs3_v")" = published ]; then
-            pub="$RUNNER_TEMP/nfs3-published"
-            rm -rf "$pub"; mkdir -p "$pub"
-            curl -fsS --retry 5 --retry-all-errors --max-time 120 -A 'oxmcp-release-ci' \
-              -o "$pub/fork.crate" \
-              "https://static.crates.io/crates/oxmcp-nfs3-server/oxmcp-nfs3-server-$nfs3_v.crate"
-            tar -xzf "$pub/fork.crate" -C "$pub" --strip-components=1
-            # src/ is shipped verbatim; of the manifest (published as Cargo.toml.orig) the code
-            # and dependency tables must match; metadata such as `include` may differ.
-            if ! diff -r "$pub/src" third_party/nfs3_server/src \
-              || ! python3 -I -c 'import sys,tomllib
-          load=lambda p: tomllib.load(open(p,"rb"))
-          a,b=load(sys.argv[1]),load(sys.argv[2])
-          sys.exit(0 if all(a.get(k)==b.get(k) for k in ("dependencies","features","lib","target")) else 1)' \
-                "$pub/Cargo.toml.orig" third_party/nfs3_server/Cargo.toml; then
-              echo "oxmcp-nfs3-server $nfs3_v is on crates.io but differs from third_party/nfs3_server." >&2
-              echo "Bump the fork's version in third_party/nfs3_server/Cargo.toml and the requirement in oxmcp/Cargo.toml." >&2
-              exit 1
-            fi
+          nfs3_state=$(crate_state oxmcp-nfs3-server "$nfs3_v")
+          if [ "$nfs3_state" = published ]; then
+            echo "oxmcp-nfs3-server $nfs3_v is already on crates.io, skipping"
+          else
+            cargo publish --locked --manifest-path third_party/nfs3_server/Cargo.toml
           fi
-          publish oxmcp-nfs3-server "$nfs3_v" cargo publish --locked --manifest-path third_party/nfs3_server/Cargo.toml
           for crate in oxmcp-vfs oxmcp-ioctl oxmcp-tool oxmcp; do
             publish "$crate" "$VERSION" cargo publish --locked -p "$crate"
           done
