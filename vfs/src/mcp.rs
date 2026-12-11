@@ -115,6 +115,10 @@ impl Source {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the persistent catalog cache wires replay in #27")
+    )]
     pub(crate) fn replay(recording: Recording) -> Self {
         Self {
             client: None,
@@ -122,6 +126,10 @@ impl Source {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the persistent catalog cache wires recording in #27")
+    )]
     pub(crate) fn recording(&self) -> Recording {
         self.recording.lock().unwrap().clone()
     }
@@ -895,7 +903,6 @@ async fn list(
                     .context("missing catalog result")?
             }
         };
-        source.record(method, directory, std::slice::from_ref(&page));
         let Some(Value::Array(mut batch)) = page.get_mut(field).map(Value::take) else {
             bail!("{method} omitted {field}");
         };
@@ -911,6 +918,14 @@ async fn list(
         budget
             .charge_page(&batch, next.as_ref())
             .with_context(|| format!("admitting {method} page"))?;
+        // Keep only what was admitted (entries and cursor), never page-level
+        // metadata, so the retained copy stays inside the catalog budget.
+        let mut admitted = serde_json::Map::new();
+        admitted.insert(field.to_owned(), Value::Array(batch.clone()));
+        if let Some(next) = &next {
+            admitted.insert("nextCursor".to_owned(), Value::String(next.clone()));
+        }
+        source.record(method, directory, &[Value::Object(admitted)]);
         entries.append(&mut batch);
         let Some(next) = next else {
             return Ok(entries);
@@ -937,10 +952,10 @@ fn replay_list(
             .iter()
             .find(|page| page.method == method && page.directory.as_deref() == directory)
         else {
-            return match directory {
+            match directory {
                 Some(directory) => bail!("recording lacks {method} for {directory}"),
                 None => bail!("recording lacks {method}"),
-            };
+            }
         };
         page.answers.clone()
     };
@@ -2536,13 +2551,10 @@ if mode >= 3:
         service.cancel().await.unwrap();
     }
 
-    fn catalog_listing(tree: &Tree) -> Vec<(String, u64, BTreeMap<&'static str, Vec<u8>>)> {
-        fn walk(
-            tree: &Tree,
-            ino: u64,
-            path: &str,
-            listing: &mut Vec<(String, u64, BTreeMap<&'static str, Vec<u8>>)>,
-        ) {
+    type Listing = Vec<(String, u64, BTreeMap<&'static str, Vec<u8>>)>;
+
+    fn catalog_listing(tree: &Tree) -> Listing {
+        fn walk(tree: &Tree, ino: u64, path: &str, listing: &mut Listing) {
             for (name, child) in &tree.node(ino).unwrap().children {
                 let node = tree.node(*child).unwrap();
                 let path = if path.is_empty() {
@@ -2589,6 +2601,35 @@ if mode >= 3:
         .unwrap();
         assert_eq!(catalog_listing(&live), catalog_listing(&replay));
         service.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replayed_page_over_the_budget_is_refused() {
+        let recording = Recording {
+            capabilities: Capabilities {
+                resources: false,
+                tools: true,
+                skills: None,
+            },
+            pages: vec![Page {
+                method: "tools/list".to_owned(),
+                directory: None,
+                answers: vec![json!({"tools": [{"name": "echo"}]})],
+            }],
+        };
+        let error = list(
+            &Source::replay(recording),
+            "tools/list",
+            "tools",
+            None,
+            &CatalogBudget::with_limit(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("admitting tools/list page"),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]
