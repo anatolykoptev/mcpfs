@@ -2132,7 +2132,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(started.status.outcome.is_err());
+        let error = started.status.outcome.as_ref().unwrap_err();
+        assert!(error.contains("tools page 2"), "{error}");
         let probe = CatalogBudget::with_limit(before);
         tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
         let empty_cost = before - probe.remaining();

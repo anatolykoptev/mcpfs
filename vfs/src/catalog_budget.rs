@@ -49,6 +49,16 @@ impl CatalogBudget {
         Ok(())
     }
 
+    /// Charge the shared pool for bytes the mount keeps whatever happens to any one
+    /// server (a shared launcher image): they are never in a refundable ledger.
+    pub(crate) fn charge_fixed(&self, bytes: usize) -> Result<()> {
+        let mut pool = self.pool.lock().unwrap();
+        *pool = pool
+            .checked_sub(bytes)
+            .context("catalog exceeds mount byte limit")?;
+        Ok(())
+    }
+
     pub(crate) fn refund(&self) {
         let mut pool = self.pool.lock().unwrap();
         let mut ledger = self.ledger.lock().unwrap();
@@ -131,6 +141,16 @@ mod tests {
         assert_eq!(budget.remaining(), 70);
         b.charge(70).unwrap();
         assert_eq!(budget.remaining(), 0);
+    }
+
+    #[test]
+    fn a_fixed_charge_survives_a_refund() {
+        let budget = CatalogBudget::with_limit(100);
+        let a = budget.child();
+        a.charge_fixed(40).unwrap();
+        a.charge(10).unwrap();
+        a.refund();
+        assert_eq!(budget.remaining(), 60);
     }
 
     #[test]

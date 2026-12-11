@@ -243,7 +243,7 @@ impl Paths {
             .context("catalog exceeds projected node limit")?;
         let mut paths = Self::with_limit(servers, named, node_limit)?;
         if let ToolForm::Executable(image) = tools {
-            paths[0].bytes.charge(image.len())?;
+            paths[0].bytes.charge_fixed(image.len())?;
             let published = windows_names::servers(names)?;
             for (index, path) in paths.iter_mut().enumerate() {
                 path.naming = naming;
