@@ -150,6 +150,39 @@ test('the deadline covers the redirect chain', async () => {
   }
 });
 
+// Mutation: re-arming the timer inside `step` makes `get` resolve and the test RED BY
+// ASSERTION (`assert.rejects` fails because the promise resolved).
+test('the deadline is one clock for the whole redirect chain', async () => {
+  // Each hop answers after 200 ms, so four hops take ~800 ms: past the 500 ms deadline as
+  // one clock, yet every single hop is under it.
+  const hopDelayMs = 200;
+  const finalServer = await server((req, res) => res.end('final body'));
+  const servers = [finalServer];
+  let next = `http://127.0.0.1:${finalServer.address().port}/final`;
+  try {
+    for (let i = 0; i < 4; i++) {
+      const target = next;
+      const s = await server((req, res) => {
+        setTimeout(() => {
+          res.writeHead(302, { location: target });
+          res.end();
+        }, hopDelayMs);
+      });
+      servers.push(s);
+      next = `http://127.0.0.1:${s.address().port}/h${i}`;
+    }
+    await assert.rejects(
+      get(next, { timeoutMs: 500, client: http }),
+      /timed out after 500 ms/,
+    );
+  } finally {
+    for (const s of servers) {
+      s.closeAllConnections();
+      s.close();
+    }
+  }
+});
+
 test('a redirect to http rejects instead of throwing out of the response callback', async () => {
   let first = true;
   const client = {
