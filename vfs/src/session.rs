@@ -240,9 +240,14 @@ impl Server {
         Ok(server)
     }
 
-    /// Whether the server sends a bearer token: `token` is what `bearer_token` resolved.
+    /// Whether the server sends a credential: a bearer token (`token` is what
+    /// `bearer_token` resolved) or HTTP Basic userinfo in the URL, which the HTTP
+    /// client sends on every request.
     fn sends_credential(&self, token: &Result<Option<String>>) -> bool {
-        self.token_source_count() > 0 || !matches!(token, Ok(None))
+        self.token_source_count() > 0
+            || !matches!(token, Ok(None))
+            || url::Url::parse(&self.uri)
+                .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
     }
 
     // No cache directory (the library default), no readable working directory, or a
@@ -1383,6 +1388,20 @@ mod tests {
                 assert_eq!(timeout, Duration::from_millis(500));
                 assert_eq!(command_policy(&servers).unwrap().timeout(), expected);
             }
+        }
+    }
+
+    #[test]
+    fn a_url_with_userinfo_keeps_no_catalog_cache() {
+        // Mutation: drop the userinfo check in `sends_credential` -> this test fails.
+        for (uri, cached) in [
+            ("https://user:secret@example.test/mcp", false),
+            ("https://user@example.test/mcp", false),
+            ("https://example.test/mcp", true),
+        ] {
+            let args = ["--cache-dir", "/tmp/oxmcp-cache", uri, "/mnt"];
+            let (_, servers, _) = parse_mount(&args.map(OsString::from)).unwrap();
+            assert_eq!(servers[0].cache(&Ok(None)).is_some(), cached, "{uri}");
         }
     }
 
