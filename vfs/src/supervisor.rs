@@ -1,0 +1,558 @@
+//! Starts a server on its first call: one shared connect attempt that every caller waits on,
+//! replaced when the connection closes, and stopped cleanly at shutdown.
+
+use std::fmt;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+use futures::future::BoxFuture;
+use tokio::sync::Notify;
+
+/// The connected thing a supervisor keeps alive.
+pub(crate) trait Link: Send + Sync + 'static {
+    fn is_closed(&self) -> bool;
+    fn stop(&self) -> BoxFuture<'_, ()>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+}
+
+pub(crate) struct Snapshot {
+    pub(crate) phase: Phase,
+    pub(crate) since: SystemTime,
+    pub(crate) failure: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct NotRunning {
+    detail: String,
+}
+
+impl NotRunning {
+    fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for NotRunning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "server not running: {}", self.detail)
+    }
+}
+
+impl std::error::Error for NotRunning {}
+
+/// One start attempt: every caller that arrives while it runs waits on it, and it stores its
+/// outcome exactly once.
+struct Attempt<L: Link> {
+    outcome: Mutex<Option<Result<Arc<L>, String>>>,
+    done: Notify,
+}
+
+impl<L: Link> Attempt<L> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            outcome: Mutex::new(None),
+            done: Notify::new(),
+        })
+    }
+
+    fn outcome(&self) -> Option<Result<Arc<L>, String>> {
+        self.outcome.lock().unwrap().clone()
+    }
+
+    fn store(&self, outcome: Result<Arc<L>, String>) {
+        *self.outcome.lock().unwrap() = Some(outcome);
+        self.done.notify_waiters();
+    }
+
+    // The outcome is stored before the notify and a waiter enables its registration before it
+    // checks, so a finished attempt can never be missed.
+    async fn result(&self) -> Result<Arc<L>, String> {
+        let notified = self.done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(outcome) = self.outcome() {
+            return outcome;
+        }
+        notified.await;
+        self.outcome()
+            .expect("the outcome is stored before the notify")
+    }
+}
+
+struct State<L: Link> {
+    phase: Phase,
+    since: SystemTime,
+    failure: Option<String>,
+    link: Option<Arc<L>>,
+    attempt: Option<Arc<Attempt<L>>>,
+    stopping: bool,
+    leases: usize,
+}
+
+enum Action<L: Link> {
+    Fail(String),
+    StopNew(Arc<L>),
+    Install(Arc<L>),
+}
+
+pub(crate) struct Supervisor<L: Link> {
+    connect: Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<L>, String>> + Send + Sync>,
+    state: Mutex<State<L>>,
+}
+
+impl<L: Link> Supervisor<L> {
+    pub(crate) fn new(
+        connect: Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<L>, String>> + Send + Sync>,
+        running: Option<Arc<L>>,
+    ) -> Arc<Self> {
+        let phase = if running.is_some() {
+            Phase::Running
+        } else {
+            Phase::Stopped
+        };
+        Arc::new(Self {
+            connect,
+            state: Mutex::new(State {
+                phase,
+                since: SystemTime::now(),
+                failure: None,
+                link: running,
+                attempt: None,
+                stopping: false,
+                leases: 0,
+            }),
+        })
+    }
+
+    /// A lease on the running link, starting one if there is none. Dropping the lease releases
+    /// it.
+    pub(crate) async fn lease(self: &Arc<Self>) -> Result<Lease<L>, NotRunning> {
+        let attempt = {
+            let mut state = self.state.lock().unwrap();
+            if state.stopping {
+                return Err(NotRunning::new("shutting down"));
+            }
+            if let Some(link) = state.link.clone() {
+                if !link.is_closed() {
+                    state.leases += 1;
+                    return Ok(Lease {
+                        supervisor: Arc::clone(self),
+                        link,
+                    });
+                }
+                state.link = None;
+            }
+            match state.attempt.clone() {
+                Some(attempt) => attempt,
+                None => {
+                    let attempt = Attempt::new();
+                    state.attempt = Some(Arc::clone(&attempt));
+                    state.phase = Phase::Starting;
+                    state.since = SystemTime::now();
+                    Self::spawn_start(Arc::clone(self), Arc::clone(&attempt));
+                    attempt
+                }
+            }
+        };
+        let link = match attempt.result().await {
+            Ok(link) => link,
+            Err(detail) => return Err(NotRunning::new(detail)),
+        };
+        // The attempt's link is held only while this same lock section still finds it running.
+        let mut state = self.state.lock().unwrap();
+        if state.stopping {
+            return Err(NotRunning::new("shutting down"));
+        }
+        let held = state
+            .link
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &link) && !current.is_closed());
+        if !held {
+            return Err(NotRunning::new("server exited"));
+        }
+        state.leases += 1;
+        Ok(Lease {
+            supervisor: Arc::clone(self),
+            link,
+        })
+    }
+
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        let state = self.state.lock().unwrap();
+        Snapshot {
+            phase: state.phase,
+            since: state.since,
+            failure: state.failure.clone(),
+        }
+    }
+
+    /// Waits for a start in flight, then stops the link. Later leases fail with "shutting down".
+    pub(crate) async fn shutdown(&self) {
+        let attempt = {
+            let mut state = self.state.lock().unwrap();
+            if state.stopping {
+                return;
+            }
+            state.stopping = true;
+            state.phase = Phase::Stopping;
+            state.since = SystemTime::now();
+            state.attempt.clone()
+        };
+        if let Some(attempt) = attempt {
+            attempt.result().await;
+        }
+        let link = self.state.lock().unwrap().link.take();
+        if let Some(link) = link {
+            link.stop().await;
+        }
+        let mut state = self.state.lock().unwrap();
+        state.phase = Phase::Stopped;
+        state.since = SystemTime::now();
+    }
+
+    // The attempt runs in a spawned task so that dropping a waiting caller cannot cancel it.
+    fn spawn_start(this: Arc<Self>, attempt: Arc<Attempt<L>>) {
+        let connect = Arc::clone(&this.connect);
+        tokio::spawn(async move {
+            let outcome = connect().await;
+            let action = {
+                let mut state = this.state.lock().unwrap();
+                state.attempt = None;
+                match outcome {
+                    Err(detail) => {
+                        state.failure = Some(detail.clone());
+                        if !state.stopping {
+                            state.phase = Phase::Stopped;
+                            state.since = SystemTime::now();
+                        }
+                        Action::Fail(detail)
+                    }
+                    Ok(link) if state.stopping => Action::StopNew(link),
+                    Ok(link) => {
+                        state.link = Some(link.clone());
+                        state.phase = Phase::Running;
+                        state.since = SystemTime::now();
+                        state.failure = None;
+                        Action::Install(link)
+                    }
+                }
+            };
+            match action {
+                Action::Fail(detail) => attempt.store(Err(detail)),
+                Action::StopNew(link) => {
+                    link.stop().await;
+                    attempt.store(Err("shutting down".to_string()));
+                }
+                Action::Install(link) => attempt.store(Ok(link)),
+            }
+        });
+    }
+}
+
+/// A held connection: dereferences to the link and releases the supervisor's lease count on
+/// drop.
+pub(crate) struct Lease<L: Link> {
+    supervisor: Arc<Supervisor<L>>,
+    link: Arc<L>,
+}
+
+impl<L: Link> Deref for Lease<L> {
+    type Target = L;
+
+    fn deref(&self) -> &L {
+        &self.link
+    }
+}
+
+impl<L: Link> Drop for Lease<L> {
+    fn drop(&mut self) {
+        self.supervisor.state.lock().unwrap().leases -= 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use futures::FutureExt;
+
+    use super::*;
+
+    struct FakeLink {
+        closed: AtomicBool,
+        stops: AtomicUsize,
+        stop_delay: Duration,
+    }
+
+    impl FakeLink {
+        fn new() -> Arc<Self> {
+            Self::with_stop_delay(Duration::ZERO)
+        }
+
+        fn with_stop_delay(stop_delay: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                closed: AtomicBool::new(false),
+                stops: AtomicUsize::new(0),
+                stop_delay,
+            })
+        }
+    }
+
+    impl Link for FakeLink {
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::Relaxed)
+        }
+
+        fn stop(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                if !self.stop_delay.is_zero() {
+                    tokio::time::sleep(self.stop_delay).await;
+                }
+                self.closed.store(true, Ordering::Relaxed);
+                self.stops.fetch_add(1, Ordering::Relaxed);
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    enum Step {
+        Serve(Duration, Arc<FakeLink>),
+        Fail(Duration, String),
+    }
+
+    fn scripted_connect(
+        steps: Vec<Step>,
+    ) -> (
+        Arc<AtomicUsize>,
+        Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<FakeLink>, String>> + Send + Sync>,
+    ) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let steps = Arc::new(steps);
+        let counter = Arc::clone(&calls);
+        let connect: Arc<
+            dyn Fn() -> BoxFuture<'static, Result<Arc<FakeLink>, String>> + Send + Sync,
+        > = Arc::new(move || {
+            let index = counter.fetch_add(1, Ordering::Relaxed);
+            let step = steps.get(index).cloned().unwrap_or_else(|| {
+                Step::Fail(Duration::ZERO, format!("no scripted connect step {index}"))
+            });
+            let (delay, outcome) = match step {
+                Step::Serve(delay, link) => (delay, Ok(link)),
+                Step::Fail(delay, detail) => (delay, Err(detail)),
+            };
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                outcome
+            })
+        });
+        (calls, connect)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn callers_share_one_connect_and_dropping_a_waiter_does_not_cancel_it() {
+        let link = FakeLink::new();
+        let (calls, connect) = scripted_connect(vec![Step::Serve(
+            Duration::from_secs(10),
+            Arc::clone(&link),
+        )]);
+        let supervisor = Supervisor::new(connect, None);
+
+        let mut first = Box::pin(supervisor.lease());
+        assert!(first.as_mut().now_or_never().is_none());
+        drop(first);
+
+        let mut second = Box::pin(supervisor.lease());
+        assert!(second.as_mut().now_or_never().is_none());
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+
+        let lease = tokio::time::timeout(Duration::from_secs(30), second)
+            .await
+            .expect("the shared connect must finish after the first caller dropped")
+            .unwrap();
+        assert!(Arc::ptr_eq(&lease.link, &link));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eight_concurrent_leases_call_connect_once() {
+        let link = FakeLink::new();
+        let (calls, connect) =
+            scripted_connect(vec![Step::Serve(Duration::from_secs(1), Arc::clone(&link))]);
+        let supervisor = Supervisor::new(connect, None);
+
+        let mut waiters: Vec<_> = (0..8).map(|_| Box::pin(supervisor.lease())).collect();
+        for waiter in &mut waiters {
+            assert!(waiter.as_mut().now_or_never().is_none());
+        }
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let mut leases = Vec::new();
+        for waiter in waiters {
+            leases.push(waiter.await.unwrap());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        for lease in &leases {
+            assert!(Arc::ptr_eq(&lease.link, &link));
+        }
+        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_connect_fails_every_waiter_and_the_next_lease_starts_fresh() {
+        let link = FakeLink::new();
+        let (calls, connect) = scripted_connect(vec![
+            Step::Fail(Duration::from_secs(1), "connection refused".to_string()),
+            Step::Serve(Duration::from_secs(1), Arc::clone(&link)),
+        ]);
+        let supervisor = Supervisor::new(connect, None);
+
+        let mut first = Box::pin(supervisor.lease());
+        assert!(first.as_mut().now_or_never().is_none());
+        let mut second = Box::pin(supervisor.lease());
+        assert!(second.as_mut().now_or_never().is_none());
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        let first = first
+            .await
+            .err()
+            .expect("the failed connect must reach every waiter");
+        let second = second
+            .await
+            .err()
+            .expect("the failed connect must reach every waiter");
+        assert_eq!(first.to_string(), "server not running: connection refused");
+        assert_eq!(second.to_string(), "server not running: connection refused");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let snapshot = supervisor.snapshot();
+        assert_eq!(snapshot.phase, Phase::Stopped);
+        assert_eq!(snapshot.failure.as_deref(), Some("connection refused"));
+
+        // The next lease starts a fresh attempt at once: no cooldown, no retry loop.
+        let mut third = Box::pin(supervisor.lease());
+        assert!(third.as_mut().now_or_never().is_none());
+        assert_eq!(supervisor.snapshot().phase, Phase::Starting);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let lease = third.await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(Arc::ptr_eq(&lease.link, &link));
+        let snapshot = supervisor.snapshot();
+        assert_eq!(snapshot.phase, Phase::Running);
+        assert_eq!(snapshot.failure, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_running_link_is_replaced_by_a_new_connect() {
+        let first = FakeLink::new();
+        let second = FakeLink::new();
+        // The first lease takes the fast path and never connects; only the replacement does.
+        let (calls, connect) =
+            scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&second))]);
+        let supervisor = Supervisor::new(connect, Some(Arc::clone(&first)));
+        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+
+        let held = supervisor.lease().await.unwrap();
+        assert!(Arc::ptr_eq(&held.link, &first));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        drop(held);
+
+        first.closed.store(true, Ordering::Relaxed);
+
+        let replaced = supervisor.lease().await.unwrap();
+        assert!(Arc::ptr_eq(&replaced.link, &second));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+        // The closed link is dead already; a replacement does not stop it.
+        assert_eq!(first.stops.load(Ordering::Relaxed), 0);
+        drop(replaced);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_racing_shutdown_fails_instead_of_slipping_past_the_phase_change() {
+        let link = FakeLink::new();
+        let (calls, connect) =
+            scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
+        let supervisor = Supervisor::new(connect, None);
+
+        let mut first = Box::pin(supervisor.lease());
+        assert!(first.as_mut().now_or_never().is_none());
+
+        // The advance drives the spawned connect to completion while the waiter future stays
+        // unpolled: the attempt installs its link, and only then does shutdown run.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+
+        supervisor.shutdown().await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
+
+        let error = first
+            .await
+            .err()
+            .expect("a lease racing shutdown must fail, never slip past the phase change");
+        assert_eq!(error.to_string(), "server not running: shutting down");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+        assert_eq!(supervisor.snapshot().failure, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_waits_for_a_start_in_flight_then_stops() {
+        let link = FakeLink::with_stop_delay(Duration::from_secs(4));
+        let (calls, connect) =
+            scripted_connect(vec![Step::Serve(Duration::ZERO, Arc::clone(&link))]);
+        let supervisor = Supervisor::new(connect, None);
+
+        let mut lease = Box::pin(supervisor.lease());
+        assert!(lease.as_mut().now_or_never().is_none());
+        assert_eq!(supervisor.snapshot().phase, Phase::Starting);
+
+        let mut shutdown = Box::pin(supervisor.shutdown());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopping);
+
+        // The advance pumps the connect task: it stops the link it made, and the attempt,
+        // and with it shutdown, are still in flight while the stop runs.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopping);
+        assert_eq!(link.stops.load(Ordering::Relaxed), 0);
+        assert!(lease.as_mut().now_or_never().is_none());
+        assert!(shutdown.as_mut().now_or_never().is_none());
+
+        // Parking on the lease lets the runtime reach the stop's deadline on its own.
+        let error = lease
+            .await
+            .err()
+            .expect("the attempt failed with the shutdown detail");
+        assert_eq!(error.to_string(), "server not running: shutting down");
+        assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+        shutdown.await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
+
+        let error = supervisor
+            .lease()
+            .await
+            .err()
+            .expect("a lease after shutdown must fail");
+        assert_eq!(error.to_string(), "server not running: shutting down");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+    }
+}

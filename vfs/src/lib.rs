@@ -13,6 +13,7 @@ mod policy;
 mod search;
 mod session;
 mod stdio;
+mod supervisor;
 #[cfg(unix)]
 mod token;
 mod tool;
