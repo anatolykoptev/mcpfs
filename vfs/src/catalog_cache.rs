@@ -138,8 +138,11 @@ pub(crate) fn load(dir: &Path, key: &Key) -> Option<Recording> {
     // One handle, one bounded read: a file replaced between a size check and
     // the read cannot push the allocation past the cap.
     let mut text = String::new();
-    let read = fs::File::open(&path)
-        .ok()?
+    let file = fs::File::open(&path).ok()?;
+    if file.metadata().ok()?.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let read = file
         .take(MAX_FILE_BYTES + 1)
         .read_to_string(&mut text)
         .ok()?;
