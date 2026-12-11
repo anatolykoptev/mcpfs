@@ -5,7 +5,11 @@ name = "oxmcp-vfs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../README.md"
 description = "Read-only filesystem semantics for MCP servers"
 
 [dependencies]
