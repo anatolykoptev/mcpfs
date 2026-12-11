@@ -128,7 +128,10 @@ impl Source {
 
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the persistent catalog cache wires recording in #27")
+        expect(
+            dead_code,
+            reason = "the persistent catalog cache wires recording in #27"
+        )
     )]
     pub(crate) fn recording(&self) -> Recording {
         self.recording.lock().unwrap().clone()
