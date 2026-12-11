@@ -16,17 +16,17 @@
         {
           "type": "toml",
           "path": "Cargo.toml",
-          "jsonpath": "$.workspace.dependencies.oxmcp-ioctl.version"
+          "jsonpath": "$.workspace.dependencies['oxmcp-ioctl'].version"
         },
         {
           "type": "toml",
           "path": "Cargo.toml",
-          "jsonpath": "$.workspace.dependencies.oxmcp-tool.version"
+          "jsonpath": "$.workspace.dependencies['oxmcp-tool'].version"
         },
         {
           "type": "toml",
           "path": "Cargo.toml",
-          "jsonpath": "$.workspace.dependencies.oxmcp-vfs.version"
+          "jsonpath": "$.workspace.dependencies['oxmcp-vfs'].version"
         },
         {
           "type": "json",

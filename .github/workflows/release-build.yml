@@ -143,7 +143,7 @@ jobs:
       # (release-please bumps them in the release PR).
       - name: Check the manifests carry the tag's version
         run: |
-          cargo_v=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p}' Cargo.toml)
+          cargo_v=$(python3 -I -c 'import tomllib;print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
           npm_v=$(python3 -I -c 'import json;print(json.load(open("npm/package.json"))["version"])')
           test "$cargo_v" = "$VERSION" || { echo "Cargo.toml $cargo_v != tag $VERSION" >&2; exit 1; }
           test "$npm_v" = "$VERSION" || { echo "npm/package.json $npm_v != tag $VERSION" >&2; exit 1; }
@@ -173,14 +173,16 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: |
           publish() {
-            if out=$("$@" 2>&1); then printf '%s\n' "$out"; return 0; fi
-            printf '%s\n' "$out" >&2
-            printf '%s' "$out" | grep -q 'already exists' || return 1
-            echo "already published, skipping"
+            name=$1; version=$2; shift 2
+            code=$(curl -s -o /dev/null -w '%{http_code}' -A 'oxmcp-release-ci' \
+              "https://crates.io/api/v1/crates/$name/$version")
+            if [ "$code" = 200 ]; then echo "$name $version is already on crates.io, skipping"; return 0; fi
+            "$@"
           }
-          publish cargo publish --locked --manifest-path third_party/nfs3_server/Cargo.toml
+          nfs3_v=$(python3 -I -c 'import tomllib;print(tomllib.load(open("third_party/nfs3_server/Cargo.toml","rb"))["package"]["version"])')
+          publish oxmcp-nfs3-server "$nfs3_v" cargo publish --locked --manifest-path third_party/nfs3_server/Cargo.toml
           for crate in oxmcp-vfs oxmcp-ioctl oxmcp-tool oxmcp; do
-            publish cargo publish --locked -p "$crate"
+            publish "$crate" "$VERSION" cargo publish --locked -p "$crate"
           done
 
       - name: Set up Node
