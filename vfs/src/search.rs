@@ -337,37 +337,37 @@ fn parse_row(text: &str) -> Result<(String, String, String)> {
 }
 
 pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
-    run_with(
-        args,
-        BufWriter::new(io::stdout().lock()),
-        |scopes, terms, out| {
-            let mut catalog =
-                BufReader::new(File::open(script).context("opening mounted search script")?);
-            let mut line = String::new();
-            let mut rows = Vec::new();
-            while catalog.read_line(&mut line)? != 0 {
-                if line.starts_with(ROW) {
-                    let (path, searchable, summary) = parse_row(&line[1..])?;
-                    let namespace = path.split('/').next().unwrap_or_default().to_owned();
-                    rows.push((namespace, path, searchable, summary));
-                }
-                line.clear();
+    run_script(script, args, BufWriter::new(io::stdout().lock()))
+}
+
+fn run_script(script: &Path, args: &[OsString], out: impl Write) -> Result<bool> {
+    run_with(args, out, |scopes, terms, out| {
+        let mut catalog =
+            BufReader::new(File::open(script).context("opening mounted search script")?);
+        let mut line = String::new();
+        let mut rows = Vec::new();
+        while catalog.read_line(&mut line)? != 0 {
+            if line.starts_with(ROW) {
+                let (path, searchable, summary) = parse_row(&line[1..])?;
+                let namespace = path.split('/').next().unwrap_or_default().to_owned();
+                rows.push((namespace, path, searchable, summary));
             }
-            print_matches(
-                scopes,
-                terms,
-                rows.iter().map(|(namespace, path, searchable, summary)| {
-                    (
-                        namespace.as_str(),
-                        path.as_str(),
-                        searchable.as_str(),
-                        summary.as_str(),
-                    )
-                }),
-                out,
-            )
-        },
-    )
+            line.clear();
+        }
+        print_matches(
+            scopes,
+            terms,
+            rows.iter().map(|(namespace, path, searchable, summary)| {
+                (
+                    namespace.as_str(),
+                    path.as_str(),
+                    searchable.as_str(),
+                    summary.as_str(),
+                )
+            }),
+            out,
+        )
+    })
 }
 
 /// Run the search CLI over a mounted executable's descriptor index.
@@ -499,41 +499,35 @@ mod tests {
 
     #[test]
     fn search_catalog_rows_accept_the_two_and_three_field_shapes() {
-        assert_eq!(
-            parse_row(r#"["tools/example","example"]"#).unwrap(),
-            (
-                "tools/example".to_owned(),
-                "example".to_owned(),
-                String::new()
-            )
+        // Through the mounted search command (`run_script`), not `parse_row`: an
+        // older host writes two-field rows and the command must still list them.
+        let search = |catalog: &str, args: &[OsString]| {
+            let dir = tempfile::tempdir().unwrap();
+            let script = dir.path().join("search");
+            std::fs::write(&script, catalog).unwrap();
+            let mut out = Vec::new();
+            run_script(&script, args, &mut out).map(|_| String::from_utf8(out).unwrap())
+        };
+        let catalog = concat!(
+            "#!/bin/sh\n",
+            "#[\"tools/old\",\"old tool\"]\n",
+            "#[\"tools/new\",\"new tool\",\"A summary\"]\n",
         );
         assert_eq!(
-            parse_row(r#"["tools/my tool","my tool searchable text"]"#).unwrap(),
-            (
-                "tools/my tool".to_owned(),
-                "my tool searchable text".to_owned(),
-                String::new()
-            )
+            search(catalog, &[]).unwrap(),
+            "tools/new\tA summary\ntools/old\n"
         );
-        assert_eq!(
-            parse_row(r#"["tools/example","example\u0000extra searchable","A summary"]"#).unwrap(),
-            (
-                "tools/example".to_owned(),
-                "example\0extra searchable".to_owned(),
-                "A summary".to_owned()
-            )
-        );
-        for text in [
+        assert_eq!(search(catalog, &["old".into()]).unwrap(), "tools/old\n");
+        for row in [
             r#"["only"]"#,
             r#"["a","b","c","d"]"#,
-            "{}",
             r#"["a","b",1]"#,
-            "not json",
+            "[not json",
         ] {
-            let error = parse_row(text).unwrap_err();
+            let error = search(&format!("#{row}\n"), &[]).unwrap_err();
             assert!(
                 error.to_string().contains("invalid mounted search catalog"),
-                "{text}: {error}"
+                "{row}: {error}"
             );
         }
     }
