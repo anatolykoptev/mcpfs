@@ -668,11 +668,13 @@ async fn connect_server(
         _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
         result = connect => result.with_context(|| format!("connecting to {label}")),
     }?;
+    let source = mcp::Source::live(service.peer().clone())
+        .with_context(|| format!("connecting to {label}"))?;
     let discover = async {
         tokio::time::timeout(
             mcp::TIMEOUT,
             mcp::catalog(
-                service.peer(),
+                &source,
                 &server.resources,
                 &server.tool_filter,
                 tools,

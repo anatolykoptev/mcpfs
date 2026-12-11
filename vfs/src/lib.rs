@@ -2,6 +2,9 @@
 // Modified in OxMCP.
 mod cache;
 mod catalog_budget;
+// Not wired yet: the next step of #27 calls it and removes this allow.
+#[allow(dead_code, reason = "wired in the next step of #27")]
+mod catalog_cache;
 mod catalog_result;
 mod credential;
 mod helper_process;
