@@ -79,9 +79,12 @@ async fn mount(args: &[OsString]) -> Result<()> {
     let helper = std::env::current_exe()?
         .canonicalize()?
         .with_file_name("oxmcp-tool");
-    let metadata = helper
-        .metadata()
-        .with_context(|| format!("locating {}", helper.display()))?;
+    let metadata = helper.metadata().with_context(|| {
+        format!(
+            "locating {} (install it with `cargo install oxmcp-tool` or keep it next to oxmcp)",
+            helper.display()
+        )
+    })?;
     ensure!(
         metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
         "{} is not executable",

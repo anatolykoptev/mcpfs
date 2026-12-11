@@ -1,0 +1,5 @@
+LICENSE
+NOTICE
+*.tgz
+vendor/
+node_modules/
