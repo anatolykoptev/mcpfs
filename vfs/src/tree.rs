@@ -1067,6 +1067,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn the_shared_launcher_image_charge_survives_a_failed_first_server() {
+        let image = ToolForm::Executable(Arc::from(vec![0u8; 4096]));
+        let paths =
+            Paths::for_mount_options(2, ["a", "b"].into_iter(), NamingPolicy::Windows, &image)
+                .unwrap();
+        let after_charge = paths[1].bytes.remaining();
+        paths[0].bytes.refund();
+        assert_eq!(paths[1].bytes.remaining(), after_charge);
+    }
+
+    #[test]
     #[cfg(target_pointer_width = "64")]
     fn posix_catalog_keeps_the_upstream_entry_and_node_cost() {
         assert_eq!(size_of::<Entry>(), 96);
