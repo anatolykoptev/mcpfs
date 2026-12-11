@@ -243,7 +243,7 @@ impl Paths {
             .context("catalog exceeds projected node limit")?;
         let mut paths = Self::with_limit(servers, named, node_limit)?;
         if let ToolForm::Executable(image) = tools {
-            paths[0].bytes.charge(image.len())?;
+            paths[0].bytes.charge_fixed(image.len())?;
             let published = windows_names::servers(names)?;
             for (index, path) in paths.iter_mut().enumerate() {
                 path.naming = naming;
@@ -272,7 +272,7 @@ impl Paths {
             .map(|_| Self {
                 paths: BTreeMap::new(),
                 entries: Vec::new(),
-                bytes: bytes.clone(),
+                bytes: bytes.child(),
                 remaining: remaining.clone(),
                 projections: if named { 2 } else { 1 },
                 naming: NamingPolicy::Posix,
@@ -1065,6 +1065,17 @@ impl Default for Paths {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_shared_launcher_image_charge_survives_a_failed_first_server() {
+        let image = ToolForm::Executable(Arc::from(vec![0u8; 4096]));
+        let paths =
+            Paths::for_mount_options(2, ["a", "b"].into_iter(), NamingPolicy::Windows, &image)
+                .unwrap();
+        let after_charge = paths[1].bytes.remaining();
+        paths[0].bytes.refund();
+        assert_eq!(paths[1].bytes.remaining(), after_charge);
+    }
 
     #[test]
     #[cfg(target_pointer_width = "64")]
