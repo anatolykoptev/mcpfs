@@ -363,7 +363,7 @@ pub fn input(args: &[OsString]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 mod tests;
 
 #[cfg(test)]
@@ -458,49 +458,4 @@ fn reserved_local_options_match_the_help_page() {
             "missing --{name} (optional)"
         );
     }
-}
-
-// Runs the generated tool with a stub driver that prints its arguments: an option
-// the script handles itself never reaches the driver as a `--fields` entry.
-#[cfg(all(test, unix))]
-#[test]
-fn reserved_local_options_are_exactly_the_ones_the_generated_tool_handles_itself() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::{Command, Stdio};
-
-    let dir = tempfile::tempdir().unwrap();
-    let driver = dir.path().join("driver");
-    std::fs::write(&driver, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let candidates = reserved_option_candidates();
-    let mut properties = serde_json::Map::new();
-    for name in &candidates {
-        properties.insert(name.clone(), serde_json::json!({"type":"string"}));
-    }
-    let desc = serde_json::json!({"inputSchema":{"type":"object","properties":properties}});
-    let tool = dir.path().join("tool");
-    std::fs::write(&tool, script(&driver, Path::new(DEFAULT_BASH), "t", &desc)).unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut handled_locally = std::collections::BTreeSet::new();
-    for name in &candidates {
-        let output = Command::new(&tool)
-            .args([format!("--{name}"), "true".to_owned()])
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let reached_driver_as_field = stdout.lines().any(|line| line == "--fields")
-            && stdout.lines().any(|line| line == name);
-        if !reached_driver_as_field {
-            handled_locally.insert(name.clone());
-        }
-    }
-    let reserved: std::collections::BTreeSet<String> = RESERVED_LOCAL_OPTIONS
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
-    assert_eq!(
-        handled_locally, reserved,
-        "handled locally: {handled_locally:?}, reserved: {reserved:?}"
-    );
 }
