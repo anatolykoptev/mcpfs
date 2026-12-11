@@ -14,6 +14,11 @@ It includes a modified copy of nfs3_server
 (https://github.com/Vaiz/nfs3), BSD 3-Clause License; see
 third_party/nfs3_server/LICENSE and MODIFICATIONS.md.
 
+It includes code from lazy-mcp (https://github.com/tkukushkin/lazy-mcp),
+MIT License: Copyright (c) 2026 Timofey Kukushkin, and from mcp-snooze
+(https://github.com/askmegit/mcp-snooze), MIT License: Copyright (c) 2026
+askmegit: the catalog cache key and the atomic cache write.
+
 The Windows executable statically links the winfsp and winfsp-sys crates
 (GPL-3.0) and is distributed under GPL-3.0; see LICENSE-GPL-3.0.txt.
 

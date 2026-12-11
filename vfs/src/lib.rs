@@ -2,6 +2,9 @@
 // Modified in OxMCP.
 mod cache;
 mod catalog_budget;
+// Not wired yet: the next step of #27 calls it and removes this allow.
+#[allow(dead_code, reason = "wired in the next step of #27")]
+mod catalog_cache;
 mod catalog_result;
 mod credential;
 mod helper_process;
@@ -875,6 +878,20 @@ mod tests {
     use std::time::{Instant, UNIX_EPOCH};
 
     use super::*;
+
+    // Mutation: set MAX_REQUEST_TIMEOUT to Duration::from_secs(7200) and this goes RED.
+    #[test]
+    fn mount_options_help_names_the_timeout_constants() {
+        let default = DEFAULT_REQUEST_TIMEOUT.as_secs();
+        let max = MAX_REQUEST_TIMEOUT.as_secs();
+        assert!(MOUNT_OPTIONS_HELP.contains(&format!("default {default} seconds")));
+        assert!(MOUNT_OPTIONS_HELP.contains(&format!("at most\n{max}).")));
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+        let readme = std::fs::read_to_string(format!("{root}/README.md")).unwrap();
+        assert!(readme.contains(&format!("Default {default}, at most {max}.")));
+        let linux = std::fs::read_to_string(format!("{root}/docs/linux.md")).unwrap();
+        assert!(linux.contains(&format!("The default is {default} seconds, fractional values are accepted and the most is {max};")));
+    }
 
     #[test]
     fn unchanged_resource_keeps_last_supplied_mime() {
