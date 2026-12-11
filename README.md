@@ -85,6 +85,14 @@ That is about 60x fewer tokens than a client that loads every schema up front. A
 brew install anatolykoptev/ox/oxmcp
 ```
 
+Homebrew 7 and later can refuse to load a formula from an untrusted tap, on `brew install` or `brew upgrade`. This is what the refusal message asks for. The one-time fix is to trust the tap, or, for the single formula, to trust only that formula:
+
+```sh
+brew trust anatolykoptev/ox
+# or:
+brew trust --formula anatolykoptev/ox/oxmcp
+```
+
 **Release archives.** Pick your target: `aarch64-apple-darwin`, `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
 
 ```sh
