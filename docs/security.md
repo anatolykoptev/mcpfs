@@ -35,7 +35,7 @@ OxMCP refuses to send a token over plain `http://` unless the host is loopback, 
 
 ### Token file
 
-`--bearer-token-file PATH` must name a regular file owned by the running user with no group or world access (for example mode `0600` or `0400`) and at most 16 KiB. It holds one non-empty line of printable ASCII, with an optional trailing newline. The mount checks the file at startup. If it is unusable, that server never connects and is listed as failed in the `status` file with an error that names the path, never the contents. The checks run on the opened file, so replacing the path after the check cannot swap in another file; the file's contents are read again on every request.
+`--bearer-token-file PATH` must name a regular file owned by the running user with no group or world access (for example mode `0600` or `0400`) and at most 16 KiB. It holds one non-empty line of non-space printable ASCII, with an optional trailing newline. A space or control character is refused. The mount checks the file at startup. If it is unusable, that server never connects and is listed as failed in the `status` file with an error that names the path, never the contents. The checks run on the opened file, so replacing the path after the check cannot swap in another file; the file's contents are read again on every request.
 
 ### Bearer token command
 
@@ -69,6 +69,8 @@ For each call the program receives one line of JSON on stdin and no arguments:
 {"version":1,"event":"tools/call","server":"docs","tool":"search_openai_docs","arguments":{"query":"streaming"}}
 ```
 
+The policy input (the JSON event written to the program's stdin) is limited to 8 MiB, the same limit as tool arguments, and a larger call is blocked because the policy input cannot be built.
+
 `server` is `null` in the single-server form. Exit status 0 before the time limit allows the call. The default is 5 seconds. Add `--policy-timeout SECONDS` with `--policy-command` directly after `mount` to allow more time, for example when the program asks a person to approve the call. The value can be fractional and must be positive and at most 300 seconds.
 
-Any other status, a timeout or a failure to start the program blocks the call, and the server never receives the request. The tool then fails with `denied by policy:` and a reason. On a nonzero exit the reason is the first line of the program's stdout, without control characters and up to 512 characters, or the exit status when that line is empty. A timeout and a failure to start have their own messages. The program does not see `OXMCP_BEARER_TOKEN`, `MCPFS_BEARER_TOKEN` or the variables named by `--bearer-token-env`, and its stderr is discarded. Cancelling the tool call stops the program.
+Any other status, a timeout or a failure to start the program blocks the call, and the server never receives the request. The tool then fails with `denied by policy:` and a reason. On a nonzero exit the reason is the first line of the program's stdout, from which control characters are stripped, kept to at most 512 characters and trimmed of trailing whitespace, or the exit status only when the result is empty. A timeout and a failure to start have their own messages. The program does not see `OXMCP_BEARER_TOKEN`, `MCPFS_BEARER_TOKEN` or the variables named by `--bearer-token-env`, and its stderr is discarded. Cancelling the tool call stops the program.
