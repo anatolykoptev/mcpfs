@@ -630,6 +630,7 @@ async fn start_server(
             Err(error) => {
                 let error = redact_endpoint(format!("{error:#}"), &server.uri);
                 report(format_args!("{error}"));
+                bytes.refund();
                 (tree::Tree::empty(bytes, naming)?, None, Err(error))
             }
         };
@@ -2099,5 +2100,42 @@ mod tests {
         assert!(text.contains("bearer token for api"), "{text}");
         assert!(text.contains(path.to_str().unwrap()), "{text}");
         assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_discovery_keeps_none_of_its_catalog_charges() {
+        use crate::catalog_budget::CatalogBudget;
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let args = vec![
+            OsString::from("/mnt"),
+            OsString::from("--server"),
+            OsString::from("a"),
+            OsString::from("stdio://"),
+            OsString::from("--command"),
+            OsString::from(python),
+            script.into_os_string(),
+            OsString::from("--fail-tools-page-2"),
+        ];
+        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let server = servers.pop().unwrap();
+        let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
+        let bytes = paths.bytes.clone();
+        let before = paths.bytes.remaining();
+        let (_cancel, cancelled) = watch::channel(());
+        let started = start_server(
+            server,
+            Arc::from([]),
+            cancelled,
+            &ToolForm::bash("oxmcp-tool"),
+            paths,
+        )
+        .await
+        .unwrap();
+        assert!(started.status.outcome.is_err());
+        let probe = CatalogBudget::with_limit(before);
+        tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
+        let empty_cost = before - probe.remaining();
+        assert_eq!(bytes.remaining(), before - empty_cost);
     }
 }

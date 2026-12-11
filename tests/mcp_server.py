@@ -196,6 +196,8 @@ def dispatch(method, params):
         assert params["uri"] == "skill://live/refs"
         return {**CACHE, "resources": [resource("skill://live/refs/today", mimeType="text/plain")]}
     if method == "tools/list":
+        if "--fail-tools-page-2" in sys.argv and params.get("cursor"):
+            raise KeyError("tools page 2")
         names = (
             ["do_stuff"]
             if not params.get("cursor")

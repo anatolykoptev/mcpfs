@@ -272,7 +272,7 @@ impl Paths {
             .map(|_| Self {
                 paths: BTreeMap::new(),
                 entries: Vec::new(),
-                bytes: bytes.clone(),
+                bytes: bytes.child(),
                 remaining: remaining.clone(),
                 projections: if named { 2 } else { 1 },
                 naming: NamingPolicy::Posix,
