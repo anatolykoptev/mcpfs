@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -47,6 +47,9 @@ pub(crate) fn key(uri: &str, command: &[OsString], cwd: Option<&Path>) -> Key {
     let mut hash = Sha256::new();
     hash_part(&mut hash, FORMAT.to_string().as_bytes());
     hash_part(&mut hash, uri.as_bytes());
+    // The argument count keeps `["server", "/srv"]` without a working directory
+    // apart from `["server"]` in `/srv`.
+    hash_part(&mut hash, command.len().to_string().as_bytes());
     for argument in command {
         hash_os_str(&mut hash, argument.as_os_str());
     }
@@ -132,11 +135,17 @@ fn create_dir(dir: &Path) -> Result<()> {
 
 pub(crate) fn load(dir: &Path, key: &Key) -> Option<Recording> {
     let path = file_path(dir, key);
-    let metadata = fs::metadata(&path).ok()?;
-    if metadata.len() > MAX_FILE_BYTES {
+    // One handle, one bounded read: a file replaced between a size check and
+    // the read cannot push the allocation past the cap.
+    let mut text = String::new();
+    let read = fs::File::open(&path)
+        .ok()?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if read as u64 > MAX_FILE_BYTES {
         return None;
     }
-    let text = fs::read_to_string(&path).ok()?;
     parse(&text).or_else(|| match serde_json::from_str::<FormatProbe>(&text) {
         Ok(probe) if probe.format != FORMAT => {
             report(format_args!(
@@ -236,6 +245,39 @@ mod tests {
             )
         );
         assert_ne!(base, key("stdio://", &command, Some(Path::new("/other"))));
+    }
+
+    // Mutation: drop the argument count in `key` -> this test goes RED.
+    #[test]
+    fn an_argument_and_a_working_directory_do_not_collide() {
+        let argument = key(
+            "stdio://",
+            &[OsString::from("server"), OsString::from("/srv")],
+            None,
+        );
+        let cwd = key(
+            "stdio://",
+            &[OsString::from("server")],
+            Some(Path::new("/srv")),
+        );
+        assert_ne!(argument, cwd);
+    }
+
+    // UTF-16LE arguments (Windows) carry NUL bytes, so the delimiter alone is
+    // not a boundary: only the length prefix tells these two apart.
+    // Mutation: drop the length digits in `hash_part` -> this test goes RED.
+    #[test]
+    fn the_length_prefix_separates_parts_that_contain_nul_bytes() {
+        let digest = |parts: &[&[u8]]| {
+            let mut hash = Sha256::new();
+            for part in parts {
+                hash_part(&mut hash, part);
+            }
+            hash.finalize()
+        };
+        let left = digest(&[b"a\0", b"b\0c\0"]);
+        let right = digest(&[b"a\0\0b", b"c\0"]);
+        assert_ne!(left, right);
     }
 
     #[test]
