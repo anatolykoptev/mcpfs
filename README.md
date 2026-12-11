@@ -67,7 +67,7 @@ That is about 60x fewer tokens than a client that loads every schema up front. A
 
 ## Features
 
-- **Tools are executables.** `--help` prints the description and schema. Pass arguments as flags (or, for nested fields, as JSON), or as a JSON object on the command line or stdin; `--pretty` indents JSON output.
+- **Tools are executables.** `--help` prints the description and schema. Pass arguments as flags (or, for nested fields, as JSON), or as a JSON object on the command line or stdin. The output of a successful call larger than 16 KiB is saved to a file and stdout shows its path, size and first 1 KiB; `--spill=false` prints it whole; `--pretty` indents JSON output.
 - **Resources and skills are files.** `cat`, `grep` and your editor read them. `~/mcp/search 'streaming'` finds tools and resources by name or description.
 - **Many servers, one mount.** `--server NAME URI` gives each server its own directory. HTTP and `stdio://` servers mix freely.
 - **Three bearer-token sources.** A file that is re-read on every request, so a rotated token needs no remount; a program; or an environment variable.
