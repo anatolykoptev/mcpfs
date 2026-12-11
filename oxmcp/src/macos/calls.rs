@@ -9,7 +9,7 @@ use oxmcp_ioctl::lookup::{
     WAIT_HOLD,
 };
 use oxmcp_ioctl::{ByteBudget, ProtocolError};
-use oxmcp_vfs::{Vfs, View};
+use oxmcp_vfs::{ShareUsers, Vfs, View};
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub const DIRECTORY_ID: u64 = 1 << 62;
@@ -51,10 +51,15 @@ pub struct Calls {
     table: Mutex<Table>,
     budget: ByteBudget,
     slots: Arc<Semaphore>,
+    share_users: Option<ShareUsers>,
+    owner_uid: u32,
+    caller: Mutex<Option<oxmcp_vfs::Caller>>,
 }
 
 impl Calls {
-    pub fn new() -> Self {
+    pub fn new(share_users: Option<ShareUsers>) -> Self {
+        // SAFETY: geteuid takes no arguments.
+        let owner_uid = unsafe { libc::geteuid() };
         Self {
             table: Mutex::new(Table {
                 sessions: HashMap::new(),
@@ -63,7 +68,34 @@ impl Calls {
             }),
             budget: ByteBudget::with_byte_limit(BUFFER_LIMIT),
             slots: Arc::new(Semaphore::new(MAX_RUNNING)),
+            share_users,
+            owner_uid,
+            caller: Mutex::new(None),
         }
+    }
+
+    /// The caller of the request being served. With no shared users, only the owner and root
+    /// are admitted; with shared users, the shared set decides.
+    pub fn caller(&self, uid: u32, gids: &[u32]) -> Option<oxmcp_vfs::Caller> {
+        match &self.share_users {
+            Some(share) => share.caller(uid, gids),
+            None => {
+                if uid != self.owner_uid && uid != 0 {
+                    return None;
+                }
+                Some(oxmcp_vfs::Caller { uid, user: None })
+            }
+        }
+    }
+
+    /// Remember the authorized caller for this request's tool calls.
+    pub fn set_caller(&self, caller: oxmcp_vfs::Caller) {
+        *self.caller.lock().unwrap() = Some(caller);
+    }
+
+    /// Take the caller established by `authorize` for the request being served.
+    pub fn take_caller(&self) -> Option<oxmcp_vfs::Caller> {
+        self.caller.lock().unwrap().take()
     }
 
     pub fn open(&self, name: OpenName, ino: u64) -> Result<u64, nfsstat3> {
@@ -185,9 +217,11 @@ impl Calls {
                 let vfs = vfs.clone();
                 let view = view.clone();
                 let budget = self.budget.clone();
+                let caller = super::nfs::request_caller();
                 tokio::spawn(async move {
                     let _slot = slot;
-                    let packet = invoke(vfs, view, session.ino, input, budget, cancelled).await;
+                    let packet =
+                        invoke(vfs, view, session.ino, input, budget, cancelled, caller).await;
                     let mut state = session.state.lock().unwrap();
                     state.cancel.take();
                     if !state.closed {
@@ -276,6 +310,7 @@ async fn invoke(
     input: Arguments,
     budget: ByteBudget,
     mut cancelled: oneshot::Receiver<()>,
+    caller: Option<oxmcp_vfs::Caller>,
 ) -> Packet {
     let parse_budget = budget.clone();
     let ParsedArguments {
@@ -294,8 +329,20 @@ async fn invoke(
         return Packet::error(UNAVAILABLE);
     };
     let fh = opened.fh;
-    let result = vfs
-        .invoke_cancellable_into(
+    let result = if let Some(caller) = caller {
+        vfs.invoke_cancellable_into_as(
+            &view,
+            ino,
+            fh,
+            arguments,
+            cancelled,
+            reservation,
+            OutputBuffer::new(budget),
+            caller,
+        )
+        .await
+    } else {
+        vfs.invoke_cancellable_into(
             &view,
             ino,
             fh,
@@ -304,7 +351,8 @@ async fn invoke(
             reservation,
             OutputBuffer::new(budget),
         )
-        .await;
+        .await
+    };
     vfs.release(ino, fh);
     result.map_or_else(
         |_| Packet::error(UNAVAILABLE),
@@ -327,7 +375,7 @@ mod tests {
 
     #[test]
     fn close_acknowledges_only_issued_session_ids() {
-        let calls = Calls::new();
+        let calls = Calls::new(None);
         let first = ACK_ID + 1;
         assert!(matches!(calls.close(first), Err(NFS3ERR_STALE)));
         let id = calls.open(OpenName { tool: 2, nonce: 0 }, 3).unwrap();

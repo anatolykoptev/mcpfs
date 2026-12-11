@@ -185,7 +185,7 @@ fn init_winfsp() -> Result<()> {
 }
 
 fn mount(args: &[OsString]) -> Result<()> {
-    let (path, mut servers, request_timeout) = parse_mount(args)?;
+    let (path, mut servers, request_timeout, _share_users) = parse_mount(args)?;
     apply_default_cache_dir(&mut servers);
     let path = mountpoint(path)?;
     let shim = std::env::current_exe()?.with_file_name("oxmcp-tool.exe");

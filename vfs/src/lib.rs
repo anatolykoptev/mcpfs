@@ -12,6 +12,7 @@ mod mcp;
 mod policy;
 mod search;
 mod session;
+mod share;
 mod stdio;
 #[cfg(unix)]
 mod token;
@@ -39,6 +40,7 @@ use crate::tree::{Kind, MIME, Node};
 pub use live::View;
 pub use search::{run as search_script, run_index as search_index};
 pub use session::{Server, Sessions, apply_default_cache_dir, parse_mount, take_token_env};
+pub use share::{Caller, ShareUsers};
 pub use tool::{Descriptor, SearchRow, input as tool_input};
 
 pub const ROOT: u64 = tree::ROOT;
@@ -57,6 +59,9 @@ directory.
 --tool-timeout is a deprecated alias of --request-timeout.
 --policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
 --policy-timeout SECONDS sets its time limit, up to 300 seconds (default 5).
+--share-user USER gives a local user (name or uid) the same read and execute access the
+mounting user has; repeat it to share with several users.
+--share-group GROUP gives every member of a local group the same access; repeatable.
 --bearer-token-file PATH (Linux and macOS) reads the token from a file (mode 0600, owned by the
 running user) on every request, so a rotated token needs no remount. Prefer it to
 --bearer-token-env: an environment variable is inherited by every child process and readable
@@ -201,6 +206,7 @@ pub struct MountOptions {
     pub request_timeout: Duration,
     pub naming: NamingPolicy,
     pub tools: ToolForm,
+    pub share_users: Option<ShareUsers>,
 }
 
 impl MountOptions {
@@ -210,6 +216,7 @@ impl MountOptions {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             naming: NamingPolicy::Posix,
             tools: ToolForm::bash(helper),
+            share_users: None,
         }
     }
 
@@ -219,6 +226,7 @@ impl MountOptions {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             naming: NamingPolicy::Windows,
             tools: ToolForm::Executable(image),
+            share_users: None,
         }
     }
 }
@@ -373,6 +381,7 @@ pub struct Vfs {
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
     policy: Option<policy::CommandPolicy>,
+    share_users: Option<ShareUsers>,
     next: AtomicU64,
     mounted: SystemTime,
 }
@@ -452,6 +461,7 @@ impl Vfs {
             handles: Mutex::default(),
             open_budget,
             policy,
+            share_users: options.share_users,
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         };
@@ -759,7 +769,8 @@ impl Vfs {
         fh: u64,
         arguments: Map<String, Value>,
     ) -> Result<ToolOutput, FsError> {
-        self.invoke_output(view, ino, fh, arguments, None).await
+        self.invoke_output(view, ino, fh, arguments, None, None)
+            .await
     }
 
     /// Invoke an open tool and send MCP cancellation when the adapter closes its handle.
@@ -771,12 +782,26 @@ impl Vfs {
         arguments: Map<String, Value>,
         cancelled: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<ToolOutput, FsError> {
-        self.invoke_output(view, ino, fh, arguments, Some(cancelled))
+        self.invoke_output(view, ino, fh, arguments, Some(cancelled), None)
+            .await
+    }
+
+    /// Invoke an open tool on behalf of `caller` (the local user the mount shared with).
+    pub async fn invoke_as(
+        &self,
+        view: &View,
+        ino: u64,
+        fh: u64,
+        arguments: Map<String, Value>,
+        caller: Caller,
+    ) -> Result<ToolOutput, FsError> {
+        self.invoke_output(view, ino, fh, arguments, None, Some(caller))
             .await
     }
 
     /// Serialize the result into the supplied writer. The argument reservation
-    /// follows the transport's request until the transport drops it.
+    /// follows the transport's request until the transport drops it. `caller` is
+    /// the local user the call came from, reported to the policy command.
     #[allow(clippy::too_many_arguments)]
     pub async fn invoke_cancellable_into<W: Write + Send + 'static>(
         &self,
@@ -796,6 +821,34 @@ impl Vfs {
             Some(cancelled),
             reservation,
             writer,
+            None,
+        )
+        .await?
+        .map_err(|_| FsError::Io)
+    }
+
+    /// Like [`Vfs::invoke_cancellable_into`], with the caller reported to a policy command.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_cancellable_into_as<W: Write + Send + 'static>(
+        &self,
+        view: &View,
+        ino: u64,
+        fh: u64,
+        arguments: Map<String, Value>,
+        cancelled: tokio::sync::oneshot::Receiver<()>,
+        reservation: Option<OwnedSemaphorePermit>,
+        writer: W,
+        caller: Caller,
+    ) -> Result<(W, Result<ToolStatus, serde_json::Error>), FsError> {
+        self.invoke_inner(
+            view,
+            ino,
+            fh,
+            arguments,
+            Some(cancelled),
+            reservation,
+            writer,
+            Some(caller),
         )
         .await?
         .map_err(|_| FsError::Io)
@@ -808,6 +861,7 @@ impl Vfs {
         fh: u64,
         arguments: Map<String, Value>,
         cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
+        caller: Option<Caller>,
     ) -> Result<ToolOutput, FsError> {
         // Keep serde_json::to_vec's initial capacity for callers that budget it.
         const INITIAL_OUTPUT_CAPACITY: usize = 128;
@@ -820,6 +874,7 @@ impl Vfs {
                 cancelled,
                 None,
                 Vec::with_capacity(INITIAL_OUTPUT_CAPACITY),
+                caller,
             )
             .await?
         {
@@ -845,6 +900,7 @@ impl Vfs {
         mut cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
         reservation: Option<OwnedSemaphorePermit>,
         mut writer: W,
+        caller: Option<Caller>,
     ) -> Result<Result<mcp::WrittenToolOutput<W>, tokio::task::JoinError>, FsError> {
         self.validate_tool(view, ino, fh)?;
         let node = view.node(ino)?;
@@ -856,6 +912,12 @@ impl Vfs {
             let status = mcp::write_call_error(&mut writer, message).map(|()| ToolStatus::Error);
             return Ok(Ok((writer, status)));
         };
+        let caller = caller.filter(|_| self.share_users.is_some()).or_else(|| {
+            self.policy.as_ref().map(|_| Caller {
+                uid: crate::share::current_uid(),
+                user: None,
+            })
+        });
         if let Some(policy) = &self.policy {
             let closed = async {
                 if let Some(cancelled) = &mut cancelled {
@@ -867,7 +929,7 @@ impl Vfs {
             let error = tokio::select! {
                 biased;
                 _ = closed => Some("tool handle closed".to_owned()),
-                result = policy.check(node.server, &tool.name, &arguments) => {
+                result = policy.check(node.server, &tool.name, &arguments, caller.as_ref()) => {
                     result.err().map(|reason| format!("denied by policy: {reason}"))
                 }
             };
@@ -997,7 +1059,7 @@ mod tests {
     #[tokio::test]
     async fn excluded_tool_cannot_be_looked_up_opened_listed_or_invoked() {
         let args = fixture_args(&["--exclude-tool", "rpc_error", "--exclude-tool", "lookup"]);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();
@@ -1081,7 +1143,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_server_leaves_the_others_mounted() {
         for down_first in [false, true] {
-            let (_, servers, _) = parse_mount(&two_servers_args(down_first)).unwrap();
+            let (_, servers, _, _) = parse_mount(&two_servers_args(down_first)).unwrap();
             let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
                 .await
                 .expect("a failed server must not fail the mount");
@@ -1120,7 +1182,7 @@ mod tests {
             ["stdio://", "/mount", "--", "/nonexistent/oxmcp-test-server"]
                 .map(Into::into)
                 .into();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1172,7 +1234,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let marker = cache.path().join("fail");
         let args = cached_fixture_args(cache.path(), &marker, "");
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a fresh cache must not fail the mount");
@@ -1181,7 +1243,7 @@ mod tests {
         assert!(vfs.lookup(&view, tools, OsStr::new("do_stuff")).is_ok());
         sessions.shutdown().await.unwrap();
         std::fs::write(&marker, b"").unwrap();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1216,14 +1278,14 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let marker = cache.path().join("fail");
         let recorded = cached_fixture_args(cache.path(), &marker, "");
-        let (_, servers, _) = parse_mount(&recorded).unwrap();
+        let (_, servers, _, _) = parse_mount(&recorded).unwrap();
         let (_vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();
         sessions.shutdown().await.unwrap();
         std::fs::write(&marker, b"").unwrap();
         let other = cached_fixture_args(cache.path(), &marker, " --fixture-name other");
-        let (_, servers, _) = parse_mount(&other).unwrap();
+        let (_, servers, _, _) = parse_mount(&other).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1281,7 +1343,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn mounted_tools(args: &[std::ffi::OsString]) -> bool {
-        let (_, servers, _) = parse_mount(args).unwrap();
+        let (_, servers, _, _) = parse_mount(args).unwrap();
         let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .expect("a failed server must not fail the mount");
@@ -1316,7 +1378,7 @@ mod tests {
     async fn a_deny_pattern_that_matches_nothing_is_reported() {
         let captured = Captured::start();
         let args = fixture_args(&["--deny-tool", "no_such_tool", "--deny-tool", "lookup"]);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (_vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
             .await
             .unwrap();

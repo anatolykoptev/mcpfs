@@ -165,7 +165,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
             .with_context(invalid_id)?;
         mount_args = rest;
     }
-    let (socket, mut servers, request_timeout) = parse_mount(mount_args)?;
+    let (socket, mut servers, request_timeout, _share_users) = parse_mount(mount_args)?;
     apply_default_cache_dir(&mut servers);
     let mut options = MountOptions::posix(helper);
     options.request_timeout = request_timeout;

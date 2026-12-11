@@ -66,8 +66,10 @@ Filters decide which tools are mounted. Resources and skills are unchanged. `--p
 For each call the program receives one line of JSON on stdin and no arguments:
 
 ```json
-{"version":1,"event":"tools/call","server":"docs","tool":"search_openai_docs","arguments":{"query":"streaming"}}
+{"version":1,"event":"tools/call","server":"docs","tool":"search_openai_docs","arguments":{"query":"streaming"},"uid":501,"user":"agent"}
 ```
+
+`uid` is the numeric uid of the local user that made the call, and `user` its user name (omitted for the mounting user, whose `uid` is still present). Both fields let a policy treat one environment differently from another, for example allowing a write tool only for the user the mounting owner trusts. Without `--share-user` or `--share-group` the fields are still present (`user` omitted), so a policy written for a shared mount keeps working on a single-user one.
 
 The policy input (the JSON event written to the program's stdin) is limited to 8 MiB, the same limit as tool arguments, and a larger call is blocked because the policy input cannot be built.
 
