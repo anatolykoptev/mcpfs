@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -27,6 +27,7 @@ use rmcp::transport::{
     StreamableHttpClientTransport, Transport,
     streamable_http_client::StreamableHttpClientTransportConfig,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
@@ -57,6 +58,94 @@ const DISCOVERY_GRACE: Duration = Duration::from_secs(30);
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) type Client = Peer<RoleClient>;
 pub(crate) type Session = RunningService<RoleClient, Cache>;
+
+/// The capability bits the catalog reads before fetching answers.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Capabilities {
+    resources: bool,
+    tools: bool,
+    skills: Option<Map<String, Value>>,
+}
+
+/// One method's answers for one directory, exactly as the server sent them.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Page {
+    method: String,
+    directory: Option<String>,
+    answers: Vec<Value>,
+}
+
+/// Everything a catalog build needs from the server. Applied state (a Tree,
+/// tool filters, server URIs, arguments, `--resource` extras) is not recorded;
+/// it is applied when a recording is replayed.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Recording {
+    capabilities: Capabilities,
+    pages: Vec<Page>,
+}
+
+/// Where a catalog's answers come from: a live session recording each answer
+/// as it fetches it, or a recording served without a server.
+#[derive(Clone)]
+pub(crate) struct Source {
+    client: Option<Client>,
+    recording: Arc<Mutex<Recording>>,
+}
+
+impl Source {
+    pub(crate) fn live(client: Client) -> Result<Self> {
+        let caps = &client
+            .peer_info()
+            .context("missing server capabilities")?
+            .capabilities;
+        Ok(Self {
+            client: Some(client),
+            recording: Arc::new(Mutex::new(Recording {
+                capabilities: Capabilities {
+                    resources: caps.resources.is_some(),
+                    tools: caps.tools.is_some(),
+                    skills: caps
+                        .extensions
+                        .as_ref()
+                        .and_then(|extensions| extensions.get(SKILLS))
+                        .cloned(),
+                },
+                pages: Vec::new(),
+            })),
+        })
+    }
+
+    pub(crate) fn replay(recording: Recording) -> Self {
+        Self {
+            client: None,
+            recording: Arc::new(Mutex::new(recording)),
+        }
+    }
+
+    pub(crate) fn recording(&self) -> Recording {
+        self.recording.lock().unwrap().clone()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.recording.lock().unwrap().capabilities.clone()
+    }
+
+    fn record(&self, method: &str, directory: Option<&str>, answers: &[Value]) {
+        let mut recording = self.recording.lock().unwrap();
+        match recording
+            .pages
+            .iter_mut()
+            .find(|page| page.method == method && page.directory.as_deref() == directory)
+        {
+            Some(page) => page.answers.extend_from_slice(answers),
+            None => recording.pages.push(Page {
+                method: method.to_owned(),
+                directory: directory.map(str::to_owned),
+                answers: answers.to_vec(),
+            }),
+        }
+    }
+}
 
 #[cfg(any(windows, target_os = "macos"))]
 struct AccountedStdio {
@@ -746,12 +835,15 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for StartupTransport<T> {
 }
 
 async fn list(
-    client: &Client,
+    source: &Source,
     method: &str,
     field: &str,
     directory: Option<&str>,
     budget: &CatalogBudget,
 ) -> Result<Vec<Value>> {
+    let Some(client) = &source.client else {
+        return replay_list(source, method, field, directory, budget);
+    };
     let mut entries = Vec::new();
     let mut cursor = None;
     let mut seen = HashSet::new();
@@ -769,6 +861,7 @@ async fn list(
                 Err(rmcp::service::ServiceError::McpError(e))
                     if first && e.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND =>
                 {
+                    source.record(method, directory, &[]);
                     return Ok(entries);
                 }
                 result => serde_json::to_value(result?)?,
@@ -802,6 +895,7 @@ async fn list(
                     .context("missing catalog result")?
             }
         };
+        source.record(method, directory, std::slice::from_ref(&page));
         let Some(Value::Array(mut batch)) = page.get_mut(field).map(Value::take) else {
             bail!("{method} omitted {field}");
         };
@@ -827,6 +921,49 @@ async fn list(
         );
         cursor = Some(next);
     }
+}
+
+fn replay_list(
+    source: &Source,
+    method: &str,
+    field: &str,
+    directory: Option<&str>,
+    budget: &CatalogBudget,
+) -> Result<Vec<Value>> {
+    let answers = {
+        let recording = source.recording.lock().unwrap();
+        let Some(page) = recording
+            .pages
+            .iter()
+            .find(|page| page.method == method && page.directory.as_deref() == directory)
+        else {
+            return match directory {
+                Some(directory) => bail!("recording lacks {method} for {directory}"),
+                None => bail!("recording lacks {method}"),
+            };
+        };
+        page.answers.clone()
+    };
+    let mut entries = Vec::new();
+    for answer in &answers {
+        let Some(Value::Array(batch)) = answer.get(field) else {
+            bail!("{method} omitted {field}");
+        };
+        ensure!(
+            entries.len().saturating_add(batch.len()) <= 100_000,
+            "{method} exceeds 100,000 entries"
+        );
+        let next = match answer.get("nextCursor") {
+            Some(Value::String(cursor)) => Some(cursor),
+            None | Some(Value::Null) => None,
+            Some(_) => bail!("{method} returned a non-string nextCursor"),
+        };
+        budget
+            .charge_page(batch, next)
+            .with_context(|| format!("admitting {method} page"))?;
+        entries.extend(batch.iter().cloned());
+    }
+    Ok(entries)
 }
 
 fn catalog_resource<'a>(paths: &'a Paths, uri: &str) -> Option<&'a Entry> {
@@ -1006,7 +1143,7 @@ fn project_skill_file(
 }
 
 async fn add_skills(
-    client: &Client,
+    source: &Source,
     paths: &mut Paths,
     skills: &[Value],
     directory_read: bool,
@@ -1015,7 +1152,7 @@ async fn add_skills(
     if directory_read {
         let mut listed = HashSet::new();
         for root in std::mem::take(&mut manifests.dynamic_roots) {
-            read_skill_tree(client, paths, root, &mut listed, &mut manifests).await?;
+            read_skill_tree(source, paths, root, &mut listed, &mut manifests).await?;
         }
     }
     for (uri, file) in manifests.files {
@@ -1026,7 +1163,7 @@ async fn add_skills(
 }
 
 async fn read_skill_tree(
-    client: &Client,
+    source: &Source,
     paths: &mut Paths,
     root: &str,
     listed: &mut HashSet<String>,
@@ -1050,11 +1187,11 @@ async fn read_skill_tree(
             paths.bytes.charge(uri_storage(&dir))?;
             listed.insert(dir.clone());
             let order = pending.len();
-            let client = client.clone();
+            let source = source.clone();
             let budget = paths.bytes.clone();
             pending.spawn(async move {
                 let entries =
-                    list(&client, READ_DIRECTORY, "resources", Some(&dir), &budget).await?;
+                    list(&source, READ_DIRECTORY, "resources", Some(&dir), &budget).await?;
                 Ok::<_, anyhow::Error>((order, dir, entries))
             });
         }
@@ -1103,29 +1240,26 @@ async fn read_skill_tree(
 
 /// Snapshot enumerable names and optionally include concrete URIs from resource templates.
 pub(crate) async fn catalog(
-    client: &Client,
+    source: &Source,
     extra: &[String],
     tool_filter: &ToolFilter,
     form: &crate::ToolForm,
     mut paths: Paths,
 ) -> Result<Tree> {
-    let caps = &client
-        .peer_info()
-        .context("missing server capabilities")?
-        .capabilities;
-    let skill_settings = caps.extensions.as_ref().and_then(|e| e.get(SKILLS));
+    let caps = source.capabilities();
+    let skill_settings = caps.skills;
     let budget = &paths.bytes;
     let discover = |supported, method, field| async move {
         if supported {
-            list(client, method, field, None, budget).await
+            list(source, method, field, None, budget).await
         } else {
             Ok(Vec::new())
         }
     };
     let (resources, skills, tools) = tokio::try_join!(
-        discover(caps.resources.is_some(), "resources/list", "resources"),
+        discover(caps.resources, "resources/list", "resources"),
         discover(skill_settings.is_some(), LIST_SKILLS, "skills"),
-        discover(caps.tools.is_some(), "tools/list", "tools"),
+        discover(caps.tools, "tools/list", "tools"),
     )?;
     for uri in extra {
         add_resource(&mut paths, uri, Entry::resource(uri, &Value::Null))?;
@@ -1134,9 +1268,11 @@ pub(crate) async fn catalog(
         let uri = desc["uri"].as_str().context("resource missing URI")?;
         add_resource(&mut paths, uri, Entry::resource(uri, &desc))?;
     }
-    let directory_read =
-        skill_settings.and_then(|settings| settings.get("directoryRead")?.as_bool()) == Some(true);
-    add_skills(client, &mut paths, &skills, directory_read).await?;
+    let directory_read = skill_settings
+        .as_ref()
+        .and_then(|settings| settings.get("directoryRead")?.as_bool())
+        == Some(true);
+    add_skills(source, &mut paths, &skills, directory_read).await?;
     let names: Vec<&str> = tools
         .iter()
         .filter_map(|desc| desc["name"].as_str())
@@ -1439,6 +1575,7 @@ mod tests {
     use rmcp::model::ErrorCode;
     use rmcp::service::ClientServiceExt;
     use rmcp::transport::async_rw::AsyncRwTransport;
+    use std::collections::BTreeMap;
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufStream, DuplexStream, Lines};
     use tokio::process::{Child, ChildStdout, Command};
@@ -1858,8 +1995,9 @@ mod tests {
     async fn skills_discovery_rejects_a_non_string_continuation() {
         let command = server_command("--invalid-skills-cursor");
         let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let source = Source::live(service.peer().clone()).unwrap();
         let error = list(
-            service.peer(),
+            &source,
             LIST_SKILLS,
             "skills",
             None,
@@ -1880,8 +2018,9 @@ mod tests {
         let service = connect("stdio://", &command, None, &[]).await.unwrap();
         let servers = Paths::for_mount(2, true).unwrap();
         let initial = servers[1].bytes.remaining();
+        let source = Source::live(service.peer().clone()).unwrap();
         let entries = list(
-            service.peer(),
+            &source,
             "resources/list",
             "resources",
             None,
@@ -1897,7 +2036,7 @@ mod tests {
         assert!(only_entries.remaining() > 0);
 
         let short = CatalogBudget::with_limit(charged - 1);
-        let error = list(service.peer(), "resources/list", "resources", None, &short)
+        let error = list(&source, "resources/list", "resources", None, &short)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("catalog exceeds mount byte limit"));
@@ -2241,8 +2380,9 @@ if mode >= 3:
         rt.block_on(async {
             let (_server, _lines, uri) = http_fixture(&[]).await;
             let service = connect(&uri, &[], None, &[]).await.unwrap();
+            let source = Source::live(service.peer().clone()).unwrap();
             let tree = catalog(
-                service.peer(),
+                &source,
                 &[],
                 &ToolFilter::default(),
                 &crate::ToolForm::bash("oxmcp-tool"),
@@ -2272,8 +2412,9 @@ if mode >= 3:
     async fn catalog_accepts_skills_extension_without_settings() {
         let command = server_command("--empty-skills-extension");
         let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let source = Source::live(service.peer().clone()).unwrap();
         let tree = catalog(
-            service.peer(),
+            &source,
             &[],
             &ToolFilter::default(),
             &crate::ToolForm::bash("oxmcp-tool"),
@@ -2289,7 +2430,6 @@ if mode >= 3:
     async fn catalog_filters_tools_by_advertised_name_and_read_only_hint() {
         let command = server_command("--modern");
         let service = connect("stdio://", &command, None, &[]).await.unwrap();
-        let form = crate::ToolForm::bash("oxmcp-tool");
         for (allow, deny, read_only, expected) in [
             (
                 &["bad/*", "look??"][..],
@@ -2311,9 +2451,15 @@ if mode >= 3:
                 deny: deny.iter().map(|pattern| (*pattern).to_owned()).collect(),
                 read_only,
             };
-            let tree = catalog(service.peer(), &[], &filter, &form, Paths::default())
-                .await
-                .unwrap();
+            let tree = catalog(
+                &Source::live(service.peer().clone()).unwrap(),
+                &[],
+                &filter,
+                &crate::ToolForm::bash("oxmcp-tool"),
+                Paths::default(),
+            )
+            .await
+            .unwrap();
             let root = tree.node(ROOT).unwrap();
             assert!(root.child("resources").is_some());
             assert!(root.child("skills").is_some());
@@ -2349,9 +2495,9 @@ if mode >= 3:
     }
 
     async fn check_extension_discovery(service: Session) {
-        let client = service.peer();
+        let source = Source::live(service.peer().clone()).unwrap();
         let tree = catalog(
-            client,
+            &source,
             &[],
             &ToolFilter::default(),
             &crate::ToolForm::bash("oxmcp-tool"),
@@ -2375,7 +2521,7 @@ if mode >= 3:
         // The first page resembles a standard ListResourcesResult, which would drop
         // the extension's descriptor fields. The second has a nameless directory.
         let directory = list(
-            client,
+            &source,
             "resources/directory/read",
             "resources",
             Some("skill://live"),
@@ -2387,6 +2533,95 @@ if mode >= 3:
         let digest = format!("sha256:{:x}", Sha256::digest(b"skill://live/SKILL.md\n"));
         assert_eq!(directory[0]["digest"], digest);
         assert_eq!(directory[1]["uri"], "skill://live/refs");
+        service.cancel().await.unwrap();
+    }
+
+    fn catalog_listing(tree: &Tree) -> Vec<(String, u64, BTreeMap<&'static str, Vec<u8>>)> {
+        fn walk(
+            tree: &Tree,
+            ino: u64,
+            path: &str,
+            listing: &mut Vec<(String, u64, BTreeMap<&'static str, Vec<u8>>)>,
+        ) {
+            for (name, child) in &tree.node(ino).unwrap().children {
+                let node = tree.node(*child).unwrap();
+                let path = if path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{path}/{name}")
+                };
+                listing.push((path.clone(), node.entry.size, node.entry.attrs.clone()));
+                if matches!(node.entry.kind, Kind::Directory) {
+                    walk(tree, *child, &path, listing);
+                }
+            }
+        }
+        let mut listing = Vec::new();
+        walk(tree, ROOT, "", &mut listing);
+        listing
+    }
+
+    #[tokio::test]
+    async fn a_replayed_recording_builds_the_same_catalog() {
+        let command = server_command("--modern");
+        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let source = Source::live(service.peer().clone()).unwrap();
+        let form = crate::ToolForm::bash("oxmcp-tool");
+        let live = catalog(
+            &source,
+            &[],
+            &ToolFilter::default(),
+            &form,
+            Paths::default(),
+        )
+        .await
+        .unwrap();
+        let json = serde_json::to_value(source.recording()).unwrap();
+        let recording: Recording = serde_json::from_value(json).unwrap();
+        let replay = catalog(
+            &Source::replay(recording),
+            &[],
+            &ToolFilter::default(),
+            &form,
+            Paths::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(catalog_listing(&live), catalog_listing(&replay));
+        service.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replay_missing_a_directory_listing_names_the_directory() {
+        let command = server_command("--modern");
+        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let source = Source::live(service.peer().clone()).unwrap();
+        catalog(
+            &source,
+            &[],
+            &ToolFilter::default(),
+            &crate::ToolForm::bash("oxmcp-tool"),
+            Paths::default(),
+        )
+        .await
+        .unwrap();
+        let mut recording = source.recording();
+        recording
+            .pages
+            .retain(|page| page.directory.as_deref() != Some("skill://live"));
+        let error = catalog(
+            &Source::replay(recording),
+            &[],
+            &ToolFilter::default(),
+            &crate::ToolForm::bash("oxmcp-tool"),
+            Paths::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        let error = format!("{error:#}");
+        assert!(error.contains(READ_DIRECTORY), "{error}");
+        assert!(error.contains("skill://live"), "{error}");
         service.cancel().await.unwrap();
     }
 
@@ -2921,7 +3156,7 @@ if mode >= 3:
                     .await
                     .unwrap();
                 let tree = catalog(
-                    service.peer(),
+                    &Source::live(service.peer().clone()).unwrap(),
                     &extra,
                     &ToolFilter::default(),
                     &crate::ToolForm::bash("oxmcp-tool"),
@@ -2951,6 +3186,7 @@ if mode >= 3:
                 .await
                 .unwrap();
             let client = service.peer();
+            let source = Source::live(client.clone()).unwrap();
             let shared = "skill://live/refs/today";
             let nested_uri = "skill://live/refs/SKILL.md";
             let digest = format!("sha256:{:064}", 0);
@@ -2969,7 +3205,7 @@ if mode >= 3:
             });
             for skills in [[nested.clone(), parent.clone()], [parent, nested]] {
                 let mut paths = Paths::default();
-                add_skills(client, &mut paths, &skills, true).await.unwrap();
+                add_skills(&source, &mut paths, &skills, true).await.unwrap();
                 let entry = catalog_resource(&paths, shared).unwrap();
                 assert_eq!(entry.attrs[MIME], b"text/plain");
                 assert_eq!(entry.attrs[DESCRIPTION], b"Shared reference");
@@ -3003,9 +3239,14 @@ if mode >= 3:
             let skill = json!({"uri": uri, "frontmatter": {"name": "Manual"}, "resources": files});
             let mut paths = Paths::default();
             let initial = paths.bytes.remaining();
-            add_skills(service.peer(), &mut paths, &[skill], false)
-                .await
-                .unwrap();
+            add_skills(
+                &Source::live(service.peer().clone()).unwrap(),
+                &mut paths,
+                &[skill],
+                false,
+            )
+            .await
+            .unwrap();
             charges.push(initial - paths.bytes.remaining());
             assert_eq!(
                 catalog_resource(&paths, uri).unwrap().attrs[FRONTMATTER],
@@ -3090,7 +3331,7 @@ if mode >= 3:
                 let cmd = server_command(mode);
                 let service = connect("stdio://", &cmd, None, &[]).await.unwrap();
                 let tree = catalog(
-                    service.peer(),
+                    &Source::live(service.peer().clone()).unwrap(),
                     &[],
                     &ToolFilter::default(),
                     &crate::ToolForm::bash("oxmcp-tool"),
