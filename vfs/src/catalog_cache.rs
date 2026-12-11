@@ -299,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_file_a_wrong_format_and_an_oversize_file_load_as_none() {
+    fn a_corrupt_file_and_a_wrong_format_load_as_none() {
         let dir = tempfile::tempdir().unwrap();
         let key = key("stdio://", &[], None);
         let path = file_path(dir.path(), &key);
@@ -307,8 +307,34 @@ mod tests {
         assert!(load(dir.path(), &key).is_none());
         fs::write(&path, json!({"format": 2, "recording": null}).to_string()).unwrap();
         assert!(load(dir.path(), &key).is_none());
-        let file = fs::File::create(&path).unwrap();
-        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+    }
+
+    // Mutation: remove both size gates in `load` (the `metadata().len()` check
+    // and the `read as u64 > MAX_FILE_BYTES` check) and this test goes RED at
+    // the oversize assertion: spaces are valid JSON whitespace, so `parse`
+    // accepts the padded content.
+    #[test]
+    fn an_oversize_file_is_refused_by_its_size_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key("stdio://", &[], None);
+        store(dir.path(), &key, &recording()).unwrap();
+        let path = file_path(dir.path(), &key);
+        let content = fs::read(&path).unwrap();
+        assert!(load(dir.path(), &key).is_some());
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let chunk = vec![b' '; 4 * 1024 * 1024];
+        let mut pad = |bytes: u64| {
+            let mut remaining = bytes;
+            while remaining > 0 {
+                let size = std::cmp::min(remaining as usize, chunk.len());
+                file.write_all(&chunk[..size]).unwrap();
+                remaining -= size as u64;
+            }
+        };
+        pad(MAX_FILE_BYTES - content.len() as u64);
+        assert!(load(dir.path(), &key).is_some());
+        pad(1);
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_FILE_BYTES + 1);
         assert!(load(dir.path(), &key).is_none());
     }
 
