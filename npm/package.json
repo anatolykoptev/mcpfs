@@ -12,7 +12,7 @@
   "bugs": "https://github.com/anatolykoptev/oxmcp/issues",
   "keywords": ["mcp", "model-context-protocol", "filesystem", "fuse", "nfs", "agents", "cli"],
   "bin": { "oxmcp": "bin/oxmcp.js" },
-  "scripts": { "prepack": "cp ../LICENSE ../NOTICE .", "postinstall": "node postinstall.js" },
+  "scripts": { "prepack": "cp ../LICENSE ../NOTICE .", "postinstall": "node postinstall.js", "test": "node --test" },
   "files": ["bin", "lib", "postinstall.js", "README.md", "LICENSE", "NOTICE"],
   "os": ["darwin", "linux"],
   "cpu": ["x64", "arm64"],
