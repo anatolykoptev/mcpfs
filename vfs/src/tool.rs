@@ -415,26 +415,7 @@ fn executable_help_uses_the_same_header_and_option_fallback_as_the_bash_script()
 
 #[cfg(test)]
 #[test]
-fn reserved_local_options_match_the_shell_parser_and_the_help_page() {
-    let parser = include_str!("tool.sh");
-    let mut parser_names: Vec<&str> = Vec::new();
-    for line in parser.lines() {
-        for fragment in line.split("$name == ").skip(1) {
-            let end = fragment
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-                .unwrap_or(fragment.len());
-            if end > 0 {
-                parser_names.push(&fragment[..end]);
-            }
-        }
-    }
-    if parser.contains("--help)") {
-        parser_names.push("help");
-    }
-    parser_names.sort_unstable();
-    let mut reserved = RESERVED_LOCAL_OPTIONS.to_vec();
-    reserved.sort_unstable();
-    assert_eq!(parser_names, reserved);
+fn reserved_local_options_match_the_help_page() {
     for name in RESERVED_LOCAL_OPTIONS.into_iter().chain(["size"]) {
         let desc = serde_json::json!({"inputSchema":{"type":"object","properties":{name:{"type":"string"}}}});
         let rendered = script(Path::new("oxmcp-tool"), Path::new(DEFAULT_BASH), "t", &desc);
@@ -448,6 +429,39 @@ fn reserved_local_options_match_the_shell_parser_and_the_help_page() {
         assert!(
             text.contains(&format!("--{name} (optional)")),
             "missing --{name} (optional)"
+        );
+    }
+}
+
+// Runs the generated tool with a stub driver that prints its arguments: an option
+// the script handles itself never reaches the driver as a `--fields` entry.
+#[cfg(all(test, unix))]
+#[test]
+fn reserved_local_options_are_exactly_the_ones_the_generated_tool_handles_itself() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().unwrap();
+    let driver = dir.path().join("driver");
+    std::fs::write(&driver, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for name in RESERVED_LOCAL_OPTIONS.into_iter().chain(["size", "limit"]) {
+        let desc = serde_json::json!({"inputSchema":{"type":"object","properties":{name:{"type":"string"}}}});
+        let tool = dir.path().join(format!("tool-{name}"));
+        std::fs::write(&tool, script(&driver, Path::new(DEFAULT_BASH), "t", &desc)).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = Command::new(&tool)
+            .args([format!("--{name}"), "true".to_owned()])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let reached_driver_as_field = stdout.lines().any(|line| line == "--fields")
+            && stdout.lines().any(|line| line == name);
+        assert_eq!(
+            !reached_driver_as_field,
+            RESERVED_LOCAL_OPTIONS.contains(&name),
+            "--{name}: stdout {stdout:?}"
         );
     }
 }
