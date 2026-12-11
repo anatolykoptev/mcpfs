@@ -4,7 +4,7 @@ mod fs;
 
 use anyhow::{Context, Result, ensure};
 use fuser::MountOption;
-use oxmcp_vfs::{MountOptions, ToolForm, Vfs, parse_mount};
+use oxmcp_vfs::{MountOptions, ToolForm, Vfs, apply_default_cache_dir, parse_mount};
 use std::ffi::{CString, OsStr, OsString};
 use std::path::{Path, PathBuf};
 use tokio::runtime::Runtime;
@@ -46,7 +46,8 @@ fn resolve_bash(default: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
 }
 
 fn mount(args: &[OsString]) -> Result<bool> {
-    let (mountpoint, servers, request_timeout) = parse_mount(args)?;
+    let (mountpoint, mut servers, request_timeout) = parse_mount(args)?;
+    apply_default_cache_dir(&mut servers);
     ensure!(
         mountpoint.is_dir(),
         "mountpoint must be an existing directory"

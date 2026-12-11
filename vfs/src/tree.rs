@@ -282,6 +282,21 @@ impl Paths {
             .collect())
     }
 
+    /// A fresh collector for replaying a recorded catalog: it shares the byte pool
+    /// and the node budget with the discovery that failed.
+    pub(crate) fn for_replay(&self) -> Paths {
+        Paths {
+            paths: BTreeMap::new(),
+            entries: Vec::new(),
+            bytes: self.bytes.clone(),
+            remaining: Arc::clone(&self.remaining),
+            projections: self.projections,
+            naming: self.naming,
+            windows_prefix: self.windows_prefix,
+            windows_skill_roots: BTreeMap::new(),
+        }
+    }
+
     pub(crate) fn naming(&self) -> NamingPolicy {
         self.naming
     }

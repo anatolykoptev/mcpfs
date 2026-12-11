@@ -115,10 +115,6 @@ impl Source {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the persistent catalog cache wires replay in #27")
-    )]
     pub(crate) fn replay(recording: Recording) -> Self {
         Self {
             client: None,
@@ -126,13 +122,6 @@ impl Source {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the persistent catalog cache wires recording in #27"
-        )
-    )]
     pub(crate) fn recording(&self) -> Recording {
         self.recording.lock().unwrap().clone()
     }

@@ -10,7 +10,7 @@ use std::process::ExitCode;
 #[cfg(target_os = "linux")]
 use {
     anyhow::{Context, Result, ensure},
-    oxmcp_vfs::{MountOptions, OpenLimits, Vfs, parse_mount},
+    oxmcp_vfs::{MountOptions, OpenLimits, Vfs, apply_default_cache_dir, parse_mount},
     signal_hook_registry::SigId,
     std::ffi::OsString,
     std::fs::{remove_file, symlink_metadata},
@@ -165,7 +165,8 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
             .with_context(invalid_id)?;
         mount_args = rest;
     }
-    let (socket, servers, request_timeout) = parse_mount(mount_args)?;
+    let (socket, mut servers, request_timeout) = parse_mount(mount_args)?;
+    apply_default_cache_dir(&mut servers);
     let mut options = MountOptions::posix(helper);
     options.request_timeout = request_timeout;
     let (_signals, shutdown) = ShutdownSignals::register()?;
