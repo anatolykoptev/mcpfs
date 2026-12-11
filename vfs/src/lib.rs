@@ -2,6 +2,7 @@
 // Modified in OxMCP.
 mod cache;
 mod catalog_budget;
+mod catalog_cache;
 mod catalog_result;
 mod credential;
 mod helper_process;
