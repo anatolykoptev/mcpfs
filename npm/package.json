@@ -1,0 +1,49 @@
+{
+  "name": "oxmcp",
+  "version": "0.4.2",
+  "description": "Mount MCP servers as a folder: every tool is a shell command, every resource a file",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/anatolykoptev/oxmcp.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/anatolykoptev/oxmcp",
+  "bugs": "https://github.com/anatolykoptev/oxmcp/issues",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "filesystem",
+    "fuse",
+    "nfs",
+    "agents",
+    "cli"
+  ],
+  "bin": {
+    "oxmcp": "bin/oxmcp.js"
+  },
+  "scripts": {
+    "prepack": "cp ../LICENSE ../NOTICE .",
+    "postinstall": "node postinstall.js",
+    "test": "node --test"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "postinstall.js",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

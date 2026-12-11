@@ -6,10 +6,13 @@ exclude = ["third_party/nfs3_server"]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "Apache-2.0"
-publish = false
+repository = "https://github.com/anatolykoptev/oxmcp"
+homepage = "https://github.com/anatolykoptev/oxmcp"
+keywords = ["mcp", "filesystem", "fuse", "nfs", "agents"]
+categories = ["command-line-utilities", "filesystem"]
 
 [workspace.dependencies]
 anyhow = "1"
@@ -26,19 +29,28 @@ tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 url = "2"
 windows-sys = "0.61.2"
+# Versions of the published workspace crates: release-please bumps them with the workspace version.
+oxmcp-ioctl = { path = "ioctl", version = "0.4.2" }
+oxmcp-tool = { path = ".", version = "0.4.2" }
+oxmcp-vfs = { path = "vfs", version = "0.4.2" }
 
 [package]
 name = "oxmcp-tool"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
 description = "Common command helpers for MCP filesystems"
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE", "NOTICE"]
 
 [dependencies]
 anyhow.workspace = true
-oxmcp-ioctl = { path = "ioctl" }
-oxmcp-vfs = { path = "vfs" }
+oxmcp-ioctl.workspace = true
+oxmcp-vfs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 serde_json.workspace = true

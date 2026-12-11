@@ -5,7 +5,7 @@ name = "oxmcp-virtiofs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
 description = "Serve MCP filesystems to Linux guests over vhost-user virtio-fs"
 
 [target.'cfg(target_os = "linux")'.dependencies]

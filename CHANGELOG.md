@@ -2,6 +2,35 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.4.2](https://github.com/anatolykoptev/oxmcp/compare/v0.4.1...v0.4.2) (2026-12-11)
+
+
+### Added
+
+* **registries:** crates.io + npm packages and Trusted Publishing on release ([#74](https://github.com/anatolykoptev/oxmcp/issues/74)) ([2b1680a](https://github.com/anatolykoptev/oxmcp/commit/2b1680a8e8983ce41be1582d1b77a96b54c59492))
+* **vfs:** a file store for catalog recordings ([#27](https://github.com/anatolykoptev/oxmcp/issues/27)) ([#64](https://github.com/anatolykoptev/oxmcp/issues/64)) ([9230d52](https://github.com/anatolykoptev/oxmcp/commit/9230d521665db1c1c669e0cabb06142878b78fbf))
+* **vfs:** drop the repeated options block from tool help and mark read-only and destructive tools ([#60](https://github.com/anatolykoptev/oxmcp/issues/60)) ([f34a261](https://github.com/anatolykoptev/oxmcp/commit/f34a261b2f1037b999747a785cadf5c093274579))
+
+
+### Fixed
+
+* **search:** accept two-field catalog rows from an older host ([#69](https://github.com/anatolykoptev/oxmcp/issues/69)) ([da18cbd](https://github.com/anatolykoptev/oxmcp/commit/da18cbdf1045d11cc1c346fadf8a6b4c16900f08))
+* **vfs:** compare --request-timeout with its cap before rounding; pin help and docs to the timeout constants ([#70](https://github.com/anatolykoptev/oxmcp/issues/70)) ([e8bfdbc](https://github.com/anatolykoptev/oxmcp/commit/e8bfdbc7d08b165c49afdfd94719ee7cf16bb8d9))
+* **vfs:** refund the catalog budget a failed server discovery charged ([#72](https://github.com/anatolykoptev/oxmcp/issues/72)) ([d4c3a53](https://github.com/anatolykoptev/oxmcp/commit/d4c3a53fa9357ee720edcce280d1a1966a3e13d0))
+
+
+### Changed
+
+* **vfs:** build the catalog through a recordable source ([#27](https://github.com/anatolykoptev/oxmcp/issues/27)) ([#62](https://github.com/anatolykoptev/oxmcp/issues/62)) ([d7e1425](https://github.com/anatolykoptev/oxmcp/commit/d7e142513b8157223259b74a239d7de21be763d5))
+
+
+### Documentation
+
+* **platform:** link the Linux and Security guides by repository URL ([#68](https://github.com/anatolykoptev/oxmcp/issues/68)) ([08b0996](https://github.com/anatolykoptev/oxmcp/commit/08b0996842ff8812bbbe71213d46bfb87534d5f1))
+* **readme:** document the tool options --pretty and --spill ([#66](https://github.com/anatolykoptev/oxmcp/issues/66)) ([f2d07f5](https://github.com/anatolykoptev/oxmcp/commit/f2d07f55228bff1b638a8276d9624bfa42e97cee))
+* **readme:** show the brew trust step for the untrusted tap ([#65](https://github.com/anatolykoptev/oxmcp/issues/65)) ([0b66a02](https://github.com/anatolykoptev/oxmcp/commit/0b66a023d1dfbd335a1c67bd3f129d9e7e27068a))
+* **security:** token charset, denial reason rule, policy input cap ([#71](https://github.com/anatolykoptev/oxmcp/issues/71)) ([05d76f5](https://github.com/anatolykoptev/oxmcp/commit/05d76f529c694380b5927bb3c7d8bbb44adf9fe0))
+
 ## [0.4.1](https://github.com/anatolykoptev/oxmcp/compare/v0.4.0...v0.4.1) (2026-12-10)
 
 

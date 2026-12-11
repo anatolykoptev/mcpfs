@@ -105,6 +105,10 @@ tar -xzf oxmcp-$v-$t.tar.gz
 
 Keep `oxmcp` and `oxmcp-tool` in the same directory. `curl` leaves no quarantine flag on the macOS archive; a browser download needs `xattr -d com.apple.quarantine oxmcp oxmcp-tool` first. The [Releases](https://github.com/anatolykoptev/oxmcp/releases) page has every archive with its `.sha256` file.
 
+**npm** (downloads the matching release archive and verifies its SHA-256): `npm i -g oxmcp`.
+
+**crates.io**: `cargo install oxmcp oxmcp-tool` (macOS needs both binaries; on Linux `oxmcp` alone is enough).
+
 **From source** with stable Rust: `cargo build --workspace --locked --release`.
 
 Platforms:
