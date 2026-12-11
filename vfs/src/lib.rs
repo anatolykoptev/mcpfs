@@ -885,12 +885,12 @@ mod tests {
         let default = DEFAULT_REQUEST_TIMEOUT.as_secs();
         let max = MAX_REQUEST_TIMEOUT.as_secs();
         assert!(MOUNT_OPTIONS_HELP.contains(&format!("default {default} seconds")));
-        assert!(MOUNT_OPTIONS_HELP.contains(&format!("at most\n{max}")));
+        assert!(MOUNT_OPTIONS_HELP.contains(&format!("at most\n{max}).")));
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
         let readme = std::fs::read_to_string(format!("{root}/README.md")).unwrap();
-        assert!(readme.contains(&format!("Default {default}, at most {max}")));
+        assert!(readme.contains(&format!("Default {default}, at most {max}.")));
         let linux = std::fs::read_to_string(format!("{root}/docs/linux.md")).unwrap();
-        assert!(linux.contains(&format!("the most is {max}")));
+        assert!(linux.contains(&format!("The default is {default} seconds, fractional values are accepted and the most is {max};")));
     }
 
     #[test]

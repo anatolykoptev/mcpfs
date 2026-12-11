@@ -458,6 +458,7 @@ fn take_request_timeout<'a>(
             .and_then(|seconds| seconds.parse().ok())
             .filter(|seconds| *seconds > 0.0 && *seconds <= MAX_REQUEST_TIMEOUT.as_secs_f64())
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .filter(|seconds| !seconds.is_zero())
             .with_context(invalid)?,
     );
     Ok(rest)
@@ -1700,7 +1701,15 @@ mod tests {
             parse_mount(&mount_args(&["--request-timeout", seconds])).map(|(_, servers, _)| servers)
         };
         // Mutation: converting before comparing (the old order) makes this RED BY ASSERTION.
-        for bad in ["0", "-1", "nan", "3600.0000000001", "3600.5", "1e9"] {
+        for bad in [
+            "0",
+            "-1",
+            "nan",
+            "1e-10",
+            "3600.0000000001",
+            "3600.5",
+            "1e9",
+        ] {
             let error = parse(bad)
                 .err()
                 .unwrap_or_else(|| panic!("{bad} was accepted"));
