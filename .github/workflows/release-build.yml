@@ -152,6 +152,56 @@ jobs:
               || { echo "$dep dependency version != $VERSION" >&2; exit 1; }
           done
 
+      # The fork is versioned on its own and published first; every manifest that depends on it
+      # must accept the version its manifest carries, or cargo publish of the consumer fails
+      # after the fork is already on the registry.
+      - name: Check the fork's version satisfies its consumers
+        run: |
+          python3 -I - <<'PY'
+          import pathlib, re, sys, tomllib
+
+          NAME = "oxmcp-nfs3-server"
+          fork = tomllib.loads(pathlib.Path("third_party/nfs3_server/Cargo.toml").read_text())["package"]
+          assert fork["name"] == NAME, fork["name"]
+          have = tuple(int(x) for x in fork["version"].split("."))
+
+          def accepts(req, have):
+              # Cargo's default (caret) requirement: >= req, same leftmost non-zero component.
+              m = re.fullmatch(r"\^?(\d+)(?:\.(\d+))?(?:\.(\d+))?", req.strip())
+              if not m:
+                  return False
+              want = tuple(int(x) if x is not None else None for x in m.groups())
+              pad = tuple(x or 0 for x in want)
+              if have < pad:
+                  return False
+              for i, x in enumerate(want):
+                  if x is None:
+                      return True
+                  if x != 0 or i == 2:
+                      return have[: i + 1] == want[: i + 1]
+              return True
+
+          def deps(node):
+              if isinstance(node, dict):
+                  for key, val in node.items():
+                      if isinstance(val, dict) and (val.get("package") or key) == NAME:
+                          yield val
+                      yield from deps(val)
+
+          found = 0
+          for manifest in sorted(pathlib.Path(".").rglob("Cargo.toml")):
+              if "target" in manifest.parts or manifest.parts[:2] == ("third_party", "nfs3_server"):
+                  continue
+              for dep in deps(tomllib.loads(manifest.read_text())):
+                  found += 1
+                  req = dep.get("version")
+                  if req is None or not accepts(req, have):
+                      sys.exit(f"{manifest}: requirement {req!r} does not accept {NAME} {fork['version']}")
+          if not found:
+              sys.exit(f"no manifest depends on {NAME}; the check is stale")
+          print(f"{found} consumer(s) accept {NAME} {fork['version']}")
+          PY
+
       - name: Install Rust 1.100.1
         # dtolnay/rust-toolchain has no release tags beyond v1; pinned to master head 2026-11-15.
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -168,18 +218,59 @@ jobs:
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       # Dependency order. A crate already on the registry at this version (a re-run) is skipped.
+      # The lookup is tri-state: 200 published, 404 absent, anything else (429, 5xx, network) is
+      # retried and then fails the job, so an outage never reads as "absent".
       - name: Publish crates
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
         run: |
+          crate_state() {
+            for attempt in 1 2 3 4 5; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -A 'oxmcp-release-ci' \
+                "https://crates.io/api/v1/crates/$1/$2") || code=000
+              case "$code" in
+                200) echo published; return 0 ;;
+                404) echo absent; return 0 ;;
+              esac
+              echo "crates.io lookup of $1 $2 returned HTTP $code (attempt $attempt of 5)" >&2
+              sleep $((attempt * 10))
+            done
+            echo "crates.io lookup of $1 $2 kept failing; not guessing whether it is published" >&2
+            return 1
+          }
           publish() {
             name=$1; version=$2; shift 2
-            code=$(curl -s -o /dev/null -w '%{http_code}' -A 'oxmcp-release-ci' \
-              "https://crates.io/api/v1/crates/$name/$version")
-            if [ "$code" = 200 ]; then echo "$name $version is already on crates.io, skipping"; return 0; fi
+            state=$(crate_state "$name" "$version")
+            if [ "$state" = published ]; then
+              echo "$name $version is already on crates.io, skipping"
+              return 0
+            fi
             "$@"
           }
+
+          # A fork version that is already published must still match this checkout's source:
+          # changing the fork without bumping its version would otherwise ship the old code.
           nfs3_v=$(python3 -I -c 'import tomllib;print(tomllib.load(open("third_party/nfs3_server/Cargo.toml","rb"))["package"]["version"])')
+          if [ "$(crate_state oxmcp-nfs3-server "$nfs3_v")" = published ]; then
+            pub="$RUNNER_TEMP/nfs3-published"
+            rm -rf "$pub"; mkdir -p "$pub"
+            curl -fsS --retry 5 --retry-all-errors --max-time 120 -A 'oxmcp-release-ci' \
+              -o "$pub/fork.crate" \
+              "https://static.crates.io/crates/oxmcp-nfs3-server/oxmcp-nfs3-server-$nfs3_v.crate"
+            tar -xzf "$pub/fork.crate" -C "$pub" --strip-components=1
+            # src/ is shipped verbatim; of the manifest (published as Cargo.toml.orig) the code
+            # and dependency tables must match; metadata such as `include` may differ.
+            if ! diff -r "$pub/src" third_party/nfs3_server/src \
+              || ! python3 -I -c 'import sys,tomllib
+          load=lambda p: tomllib.load(open(p,"rb"))
+          a,b=load(sys.argv[1]),load(sys.argv[2])
+          sys.exit(0 if all(a.get(k)==b.get(k) for k in ("dependencies","features","lib","target")) else 1)' \
+                "$pub/Cargo.toml.orig" third_party/nfs3_server/Cargo.toml; then
+              echo "oxmcp-nfs3-server $nfs3_v is on crates.io but differs from third_party/nfs3_server." >&2
+              echo "Bump the fork's version in third_party/nfs3_server/Cargo.toml and the requirement in oxmcp/Cargo.toml." >&2
+              exit 1
+            fi
+          fi
           publish oxmcp-nfs3-server "$nfs3_v" cargo publish --locked --manifest-path third_party/nfs3_server/Cargo.toml
           for crate in oxmcp-vfs oxmcp-ioctl oxmcp-tool oxmcp; do
             publish "$crate" "$VERSION" cargo publish --locked -p "$crate"
@@ -196,10 +287,24 @@ jobs:
           npm --version
           node -e 'const [a,b,c]=process.argv[1].split(".").map(Number);process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$(npm --version)"
 
+      # Tri-state like the crates: exit 0 with the version is published, E404 (or an empty answer)
+      # is absent, any other failure is retried and then fails the job.
       - name: Publish to npm
         working-directory: npm
         run: |
-          if [ "$(npm view "oxmcp@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+          state=
+          for attempt in 1 2 3 4 5; do
+            if out=$(npm view "oxmcp@$VERSION" version 2>"$RUNNER_TEMP/npm-view.err"); then
+              if [ "$out" = "$VERSION" ]; then state=published; else state=absent; fi
+              break
+            fi
+            if grep -q 'E404' "$RUNNER_TEMP/npm-view.err"; then state=absent; break; fi
+            echo "npm view oxmcp@$VERSION failed (attempt $attempt of 5):" >&2
+            tail -n 3 "$RUNNER_TEMP/npm-view.err" >&2
+            sleep $((attempt * 10))
+          done
+          [ -n "$state" ] || { echo "npm lookup of oxmcp@$VERSION kept failing; not guessing whether it is published" >&2; exit 1; }
+          if [ "$state" = published ]; then
             echo "oxmcp@$VERSION is already on npm, skipping"
           else
             npm publish --access public
