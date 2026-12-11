@@ -2,8 +2,6 @@
 // Modified in OxMCP.
 mod cache;
 mod catalog_budget;
-// Not wired yet: the next step of #27 calls it and removes this allow.
-#[allow(dead_code, reason = "wired in the next step of #27")]
 mod catalog_cache;
 mod catalog_result;
 mod credential;
@@ -40,7 +38,7 @@ use crate::tree::{Kind, MIME, Node};
 
 pub use live::View;
 pub use search::{run as search_script, run_index as search_index};
-pub use session::{Server, Sessions, parse_mount, take_token_env};
+pub use session::{Server, Sessions, apply_default_cache_dir, parse_mount, take_token_env};
 pub use tool::{Descriptor, SearchRow, input as tool_input};
 
 pub const ROOT: u64 = tree::ROOT;
@@ -51,6 +49,9 @@ pub const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
 /// The option text every mount adapter prints under its own synopsis: one copy, so the
 /// adapters cannot drift apart.
 pub const MOUNT_OPTIONS_HELP: &str = "\
+--cache-dir DIR stores each server's catalog under DIR and mounts a server that fails to
+start from its cached catalog. Without it, the mount uses the operating system's cache
+directory.
 --request-timeout SECONDS sets the resource and tool request timeout (default 5 seconds, at most
 3600). Within a named server's options it overrides the mount default for that server.
 --tool-timeout is a deprecated alias of --request-timeout.
@@ -457,10 +458,19 @@ impl Vfs {
         Ok(Some((Arc::new(vfs), sessions)))
     }
 
-    fn backend(&self, server: usize) -> &Backend {
-        self.backends[server]
+    fn backend(&self, server: usize) -> Option<&Backend> {
+        self.backends[server].as_ref()
+    }
+
+    // The text a cached mount reports where a server that failed at startup
+    // would answer: the first line of its failed status detail.
+    fn server_not_running(&self, server: usize) -> String {
+        let detail = self.status[server]
+            .outcome
             .as_ref()
-            .expect("a failed server projects no tool or resource")
+            .err()
+            .and_then(|detail| detail.lines().next());
+        format!("server not running: {}", detail.unwrap_or(""))
     }
 
     /// The catalog as of now. An adapter takes it once per kernel request.
@@ -564,7 +574,11 @@ impl Vfs {
                 )
             }
             Kind::Resource(resource) => {
-                let backend = self.backend(node.server);
+                let Some(backend) = self.backend(node.server) else {
+                    let message = self.server_not_running(node.server);
+                    report(format_args!("{message}"));
+                    return Err(FsError::Io);
+                };
                 let data = backend
                     .cache
                     .read(
@@ -837,7 +851,11 @@ impl Vfs {
         let Kind::Tool(tool) = &node.entry.kind else {
             return Err(FsError::NotTool);
         };
-        let backend = self.backend(node.server);
+        let Some(backend) = self.backend(node.server) else {
+            let message = self.server_not_running(node.server);
+            let status = mcp::write_call_error(&mut writer, message).map(|()| ToolStatus::Error);
+            return Ok(Ok((writer, status)));
+        };
         if let Some(policy) = &self.policy {
             let closed = async {
                 if let Some(cancelled) = &mut cancelled {
@@ -1117,6 +1135,181 @@ mod tests {
             "{text}"
         );
         sessions.shutdown().await.unwrap();
+    }
+
+    pub(crate) fn cached_fixture_args(
+        cache: &std::path::Path,
+        marker: &std::path::Path,
+        extra: &str,
+    ) -> Vec<std::ffi::OsString> {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let script =
+            format!("if [ -e \"$1\" ]; then exit 1; fi; exec python3 \"$2\" --modern{extra}");
+        [
+            OsStr::new("--cache-dir"),
+            cache.as_os_str(),
+            OsStr::new("stdio://"),
+            OsStr::new("/mount"),
+            OsStr::new("--"),
+            OsStr::new("sh"),
+            OsStr::new("-c"),
+            OsStr::new(script.as_str()),
+            OsStr::new("sh"),
+            marker.as_os_str(),
+            fixture.as_os_str(),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect()
+    }
+
+    // A stdio fixture behind a wrapper that exits 1 while the marker file exists:
+    // the mount succeeds before it and fails after it. `extra` keeps two
+    // definitions apart in the cache key.
+    #[tokio::test]
+    async fn a_failed_server_mounts_from_its_catalog_cache() {
+        let cache = tempfile::tempdir().unwrap();
+        let marker = cache.path().join("fail");
+        let args = cached_fixture_args(cache.path(), &marker, "");
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
+            .await
+            .expect("a fresh cache must not fail the mount");
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        assert!(vfs.lookup(&view, tools, OsStr::new("do_stuff")).is_ok());
+        sessions.shutdown().await.unwrap();
+        std::fs::write(&marker, b"").unwrap();
+        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
+            .await
+            .expect("a failed server must not fail the mount");
+        let view = vfs.view();
+        let tools = vfs.lookup(&view, ROOT, OsStr::new("tools")).unwrap().ino;
+        let tool = vfs
+            .lookup(&view, tools, OsStr::new("do_stuff"))
+            .unwrap()
+            .ino;
+        let status = vfs.lookup(&view, ROOT, OsStr::new("status")).unwrap().ino;
+        let text = String::from_utf8(read_all(&vfs, status).await).unwrap();
+        let fields: Vec<_> = text.trim_end().splitn(4, '\t').collect();
+        assert_eq!(fields[..2], ["-", "failed"], "{text}");
+        assert!(
+            fields[3].starts_with("connecting to MCP server: "),
+            "{text}"
+        );
+        let opened = vfs.open(&view, tool).await.unwrap();
+        let output = vfs
+            .invoke(&view, tool, opened.fh, Map::new())
+            .await
+            .unwrap();
+        assert_eq!(output.status, ToolStatus::Error);
+        let body: Value = serde_json::from_slice(&output.bytes).unwrap();
+        let message = body["error"]["message"].as_str().expect("an error message");
+        assert!(message.starts_with("server not running: "), "{message}");
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_different_argv_misses_the_catalog_cache() {
+        let cache = tempfile::tempdir().unwrap();
+        let marker = cache.path().join("fail");
+        let recorded = cached_fixture_args(cache.path(), &marker, "");
+        let (_, servers, _) = parse_mount(&recorded).unwrap();
+        let (_vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
+            .await
+            .unwrap();
+        sessions.shutdown().await.unwrap();
+        std::fs::write(&marker, b"").unwrap();
+        let other = cached_fixture_args(cache.path(), &marker, " --fixture-name other");
+        let (_, servers, _) = parse_mount(&other).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
+            .await
+            .expect("a failed server must not fail the mount");
+        let view = vfs.view();
+        assert_eq!(listing(&view, ROOT), [".", "..", "search", "status"]);
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    fn write_token(path: &std::path::Path, token: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, token).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // An HTTP fixture that answers 401 unless the request carries the token now in `required`.
+    #[cfg(unix)]
+    async fn auth_fixture(required: &std::path::Path) -> (tokio::process::Child, String) {
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let mut server = tokio::process::Command::new("python3")
+            .arg(fixture)
+            .args(["--http", "--require-token-file"])
+            .arg(required)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        let port = lines.next_line().await.unwrap().expect("a port line");
+        (server, format!("http://127.0.0.1:{port}/mcp"))
+    }
+
+    #[cfg(unix)]
+    fn http_cached_args(
+        cache: &std::path::Path,
+        token: &std::path::Path,
+        uri: &str,
+    ) -> Vec<std::ffi::OsString> {
+        [
+            OsStr::new("--cache-dir"),
+            cache.as_os_str(),
+            OsStr::new("/mount"),
+            OsStr::new("--server"),
+            OsStr::new("api"),
+            OsStr::new(uri),
+            OsStr::new("--bearer-token-file"),
+            token.as_os_str(),
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect()
+    }
+
+    #[cfg(unix)]
+    async fn mounted_tools(args: &[std::ffi::OsString]) -> bool {
+        let (_, servers, _) = parse_mount(args).unwrap();
+        let (vfs, sessions) = Vfs::connect(servers, MountOptions::posix("oxmcp-tool"), None)
+            .await
+            .expect("a failed server must not fail the mount");
+        let view = vfs.view();
+        let mounted = listing(&view, ROOT).contains(&"tools".to_owned());
+        sessions.shutdown().await.unwrap();
+        mounted
+    }
+
+    // A server that sends a credential is never cached: a catalog may differ per credential.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_sends_a_credential_keeps_no_catalog_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
+        let token = dir.path().join("token");
+        write_token(&required, "first-token");
+        write_token(&token, "first-token");
+        let (mut server, uri) = auth_fixture(&required).await;
+        let args = http_cached_args(&cache, &token, &uri);
+        assert!(mounted_tools(&args).await);
+        let stored = std::fs::read_dir(&cache).map_or(0, Iterator::count);
+        assert_eq!(
+            stored, 0,
+            "a catalog was recorded for an authenticated server"
+        );
+        server.kill().await.unwrap();
+        assert!(!mounted_tools(&args).await);
     }
 
     #[tokio::test]

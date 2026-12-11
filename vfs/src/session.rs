@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::catalog_cache;
 use crate::tool_filter::ToolFilter;
 use crate::{
     DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, policy,
@@ -80,6 +81,7 @@ pub struct Server {
     token_file: Option<crate::token::TokenFile>,
     command: Vec<OsString>,
     policy_command: Option<(PathBuf, Duration)>,
+    cache_dir: Option<PathBuf>,
 }
 
 impl Server {
@@ -104,6 +106,7 @@ impl Server {
             token_file: None,
             command: Vec::new(),
             policy_command: None,
+            cache_dir: None,
         };
         while !options.is_empty() {
             match options {
@@ -237,6 +240,30 @@ impl Server {
         Ok(server)
     }
 
+    /// Whether the server sends a credential: a bearer token (`token` is what
+    /// `bearer_token` resolved) or HTTP Basic userinfo in the URL, which the HTTP
+    /// client sends on every request.
+    fn sends_credential(&self, token: &Result<Option<String>>) -> bool {
+        self.token_source_count() > 0
+            || !matches!(token, Ok(None))
+            || url::Url::parse(&self.uri)
+                .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+    }
+
+    // No cache directory (the library default), no readable working directory, or a
+    // server that sends a credential: the server mounts without a cache.
+    fn cache(&self, token: &Result<Option<String>>) -> Option<Cache> {
+        if self.sends_credential(token) {
+            return None;
+        }
+        let dir = self.cache_dir.clone()?;
+        let cwd = std::env::current_dir().ok()?;
+        Some(Cache {
+            dir,
+            key: catalog_cache::key(&self.uri, &self.command, Some(&cwd)),
+        })
+    }
+
     fn has_token_file(&self) -> bool {
         #[cfg(unix)]
         return self.token_file.is_some();
@@ -351,6 +378,11 @@ impl Server {
         }
         token.map(credential::Auth::Static)
     }
+}
+
+struct Cache {
+    dir: PathBuf,
+    key: catalog_cache::Key,
 }
 
 /// The default-token variables as they were at process start, each kept with its own name.
@@ -469,6 +501,7 @@ fn leading_options<'a>(
     timeout: &mut Option<Duration>,
     policy: &mut Option<PathBuf>,
     policy_timeout: &mut Option<Duration>,
+    cache_dir: &mut Option<PathBuf>,
     deprecated: &mut Deprecated,
 ) -> Result<&'a [OsString]> {
     // In the legacy named form the first token is a mountpoint, even if it
@@ -487,6 +520,15 @@ fn leading_options<'a>(
                 };
                 ensure!(!program.is_empty(), "--policy-command requires a program");
                 *policy = Some(program.into());
+                args = tail;
+            }
+            [flag, ..] if flag == "--cache-dir" => {
+                ensure!(cache_dir.is_none(), "duplicate --cache-dir");
+                let [_, value, tail @ ..] = args else {
+                    bail!("--cache-dir requires a directory");
+                };
+                ensure!(!value.is_empty(), "--cache-dir requires a directory");
+                *cache_dir = Some(PathBuf::from(value));
                 args = tail;
             }
             [flag, ..] if flag == "--policy-timeout" => {
@@ -530,11 +572,13 @@ fn parse_mount_options<'a>(
     let mut timeout = None;
     let mut policy = None;
     let mut policy_timeout = None;
+    let mut cache_dir = None;
     let args = leading_options(
         args,
         &mut timeout,
         &mut policy,
         &mut policy_timeout,
+        &mut cache_dir,
         deprecated,
     )?;
     ensure!(
@@ -583,6 +627,9 @@ fn parse_mount_options<'a>(
             )?);
         }
         servers[0].policy_command = policy;
+        for server in &mut servers {
+            server.cache_dir = cache_dir.clone();
+        }
         return Ok((
             Path::new(first),
             servers,
@@ -594,11 +641,29 @@ fn parse_mount_options<'a>(
     };
     let mut server = Server::parse(None, first, options, &mut timeout, deprecated)?;
     server.policy_command = policy;
+    server.cache_dir = cache_dir;
     Ok((
         Path::new(mount),
         vec![server],
         timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
     ))
+}
+
+/// Give every server without `--cache-dir` the operating system's default catalog
+/// cache directory. A system without a default keeps no cache. The mount adapters
+/// call this after [`parse_mount`]; library callers decide for themselves.
+pub fn apply_default_cache_dir(servers: &mut [Server]) {
+    let Some(default) = catalog_cache::default_dir() else {
+        report(format_args!(
+            "catalog cache: no default cache directory on this system, mounting without a cache"
+        ));
+        return;
+    };
+    for server in servers {
+        if server.cache_dir.is_none() {
+            server.cache_dir = Some(default.clone());
+        }
+    }
 }
 
 /// How one server's startup ended, as shown in the mount's `status` file.
@@ -624,16 +689,65 @@ async fn start_server(
     let bytes = paths.bytes.clone();
     let naming = paths.naming();
     let name = server.name.clone();
-    let (tree, service, outcome) =
-        match connect_server(&mut server, &token_envs, &mut cancelled, tools, paths).await {
-            Ok((tree, service)) => (tree, Some(service), Ok(())),
-            Err(error) => {
-                let error = redact_endpoint(format!("{error:#}"), &server.uri);
-                report(format_args!("{error}"));
-                bytes.refund();
-                (tree::Tree::empty(bytes, naming)?, None, Err(error))
+    let label = name.clone().unwrap_or_else(|| "MCP server".into());
+    let token = server.bearer_token();
+    let cache = server.cache(&token);
+    let replay = cache.as_ref().map(|_| paths.for_replay());
+    let live = paths.reservation();
+    let (tree, service, outcome) = match connect_server(
+        &mut server,
+        token,
+        &token_envs,
+        &mut cancelled,
+        tools,
+        paths,
+    )
+    .await
+    {
+        Ok((tree, service, recording)) => {
+            if let Some(cache) = &cache
+                && let Err(error) = catalog_cache::store(&cache.dir, &cache.key, &recording)
+            {
+                report(format_args!(
+                    "catalog cache: could not store the recording for {label}: {error:#}"
+                ));
             }
-        };
+            (tree, Some(service), Ok(()))
+        }
+        Err(error) => {
+            let error = redact_endpoint(format!("{error:#}"), &server.uri);
+            report(format_args!("{error}"));
+            live.release();
+            let cached = cache
+                .as_ref()
+                .and_then(|cache| catalog_cache::load(&cache.dir, &cache.key));
+            let tree = match (replay, cached) {
+                (Some(paths), Some(recording)) => {
+                    let replayed = paths.reservation();
+                    match mcp::catalog(
+                        &mcp::Source::replay(recording),
+                        &server.resources,
+                        &server.tool_filter,
+                        tools,
+                        paths,
+                    )
+                    .await
+                    {
+                        Ok(tree) => tree,
+                        Err(replay_error) => {
+                            replayed.release();
+                            report(format_args!(
+                                "catalog cache: could not replay the recording for {label}: {replay_error:#}"
+                            ));
+                            tree::Tree::empty(bytes, naming)?
+                        }
+                    }
+                }
+                _ => tree::Tree::empty(bytes, naming)?,
+            };
+            (tree, None, Err(error))
+        }
+    };
     Ok(Started {
         status: ServerStatus {
             name,
@@ -647,19 +761,18 @@ async fn start_server(
 
 async fn connect_server(
     server: &mut Server,
+    token: Result<Option<String>>,
     token_envs: &Arc<[String]>,
     cancelled: &mut watch::Receiver<()>,
     tools: &ToolForm,
     paths: tree::Paths,
-) -> Result<(tree::Tree, mcp::Session)> {
+) -> Result<(tree::Tree, mcp::Session, mcp::Recording)> {
     let label = server.name.clone().unwrap_or_else(|| "MCP server".into());
     #[cfg(unix)]
     server
         .check_token_file()
         .with_context(|| format!("connecting to {label}"))?;
-    let token = server
-        .bearer_token()
-        .with_context(|| format!("connecting to {label}"))?;
+    let token = token.with_context(|| format!("connecting to {label}"))?;
     server
         .check_bearer_transport(token.is_some())
         .with_context(|| format!("connecting to {label}"))?;
@@ -691,7 +804,7 @@ async fn connect_server(
         result = discover => result.with_context(|| format!("discovering {label}")),
     };
     match tree {
-        Ok(tree) => Ok((tree, service)),
+        Ok(tree) => Ok((tree, service, source.recording())),
         Err(error) => {
             if let Err(close) = service.cancel().await {
                 report(format_args!("closing {label}: {close:#}"));
@@ -1275,6 +1388,79 @@ mod tests {
                 assert_eq!(timeout, Duration::from_millis(500));
                 assert_eq!(command_policy(&servers).unwrap().timeout(), expected);
             }
+        }
+    }
+
+    #[test]
+    fn a_url_with_userinfo_keeps_no_catalog_cache() {
+        // Mutation: drop the userinfo check in `sends_credential` -> this test fails.
+        for (uri, cached) in [
+            ("https://user:secret@example.test/mcp", false),
+            ("https://user@example.test/mcp", false),
+            ("https://example.test/mcp", true),
+        ] {
+            let args = ["--cache-dir", "/tmp/oxmcp-cache", uri, "/mnt"];
+            let (_, servers, _) = parse_mount(&args.map(OsString::from)).unwrap();
+            assert_eq!(servers[0].cache(&Ok(None)).is_some(), cached, "{uri}");
+        }
+    }
+
+    #[test]
+    fn cache_dir_reaches_every_server_and_rejects_empty_and_duplicate_values() {
+        let named = [
+            "--cache-dir",
+            "/tmp/oxmcp-cache",
+            "/mnt",
+            "--server",
+            "a",
+            "stdio://",
+            "--command",
+            "fixture",
+            "--server",
+            "b",
+            "https://example.test",
+        ];
+        let (_, servers, _) = parse_mount(&named.map(OsString::from)).unwrap();
+        assert_eq!(
+            servers
+                .iter()
+                .map(|server| server.cache_dir.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some(Path::new("/tmp/oxmcp-cache")); 2]
+        );
+        let single = [
+            "--cache-dir",
+            "/tmp/oxmcp-cache",
+            "stdio://",
+            "/mnt",
+            "--",
+            "fixture",
+        ];
+        let (_, servers, _) = parse_mount(&single.map(OsString::from)).unwrap();
+        assert_eq!(
+            servers[0].cache_dir,
+            Some(PathBuf::from("/tmp/oxmcp-cache"))
+        );
+        for (invalid, expected) in [
+            (
+                vec![
+                    "--cache-dir",
+                    "a",
+                    "--cache-dir",
+                    "b",
+                    "https://example.test",
+                    "/mnt",
+                ],
+                "duplicate --cache-dir",
+            ),
+            (
+                vec!["--cache-dir", "", "https://example.test", "/mnt"],
+                "--cache-dir requires a directory",
+            ),
+            (vec!["--cache-dir"], "--cache-dir requires a directory"),
+        ] {
+            let args: Vec<_> = invalid.iter().map(OsString::from).collect();
+            assert_eq!(parse_mount(&args).err().unwrap().to_string(), expected);
         }
     }
 
@@ -2138,5 +2324,51 @@ mod tests {
         tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
         let empty_cost = before - probe.remaining();
         assert_eq!(bytes.remaining(), before - empty_cost);
+    }
+
+    // Mutation: drop the `replayed.release()` call in `start_server` -> this goes RED.
+    #[tokio::test]
+    async fn a_discarded_replay_leaves_the_budgets_as_they_were() {
+        use crate::catalog_budget::CatalogBudget;
+        let cache = tempfile::tempdir().unwrap();
+        let marker = cache.path().join("fail");
+        let args = crate::tests::cached_fixture_args(cache.path(), &marker, "");
+        let (_cancel, cancelled) = watch::channel(());
+        let tools = ToolForm::bash("oxmcp-tool");
+        let start = |limit: usize| {
+            let (_, mut servers, _) = parse_mount(&args).unwrap();
+            let mut paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
+            paths.bytes = CatalogBudget::with_limit(limit);
+            (servers.pop().unwrap(), paths)
+        };
+        let (server, paths) = start(1 << 30);
+        let started = start_server(server, Arc::from([]), cancelled.clone(), &tools, paths)
+            .await
+            .unwrap();
+        started.status.outcome.as_ref().unwrap();
+        started.service.unwrap().cancel().await.unwrap();
+
+        // With the marker the live attempt fails at once and the replay is the only build:
+        // one byte less than it needs makes it fail part-way.
+        std::fs::write(&marker, b"").unwrap();
+        let (server, paths) = start(1 << 30);
+        let bytes = paths.bytes.clone();
+        let started = start_server(server, Arc::from([]), cancelled.clone(), &tools, paths)
+            .await
+            .unwrap();
+        assert!(started.status.outcome.is_err());
+        let limit = (1 << 30) - bytes.remaining() - 1;
+        let (server, paths) = start(limit);
+        let bytes = paths.bytes.clone();
+        let shared = paths.reservation();
+        let nodes = shared.remaining_nodes();
+        let started = start_server(server, Arc::from([]), cancelled, &tools, paths)
+            .await
+            .expect("the empty fallback must fit what the discarded replay released");
+        assert!(started.status.outcome.is_err());
+        let probe = CatalogBudget::with_limit(limit);
+        tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
+        assert_eq!(bytes.remaining(), probe.remaining());
+        assert_eq!(shared.remaining_nodes(), nodes);
     }
 }
