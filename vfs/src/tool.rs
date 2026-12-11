@@ -271,6 +271,9 @@ fn script_with_limits(
     out
 }
 
+// tool.sh must handle exactly these names before the -- delimiter.
+pub(crate) const RESERVED_LOCAL_OPTIONS: [&str; 3] = ["help", "pretty", "spill"];
+
 fn is_option_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['=', '\0'])
 }
@@ -408,4 +411,43 @@ fn executable_help_uses_the_same_header_and_option_fallback_as_the_bash_script()
     assert_eq!(options["flag"], "boolean");
     assert_eq!(options["topic"], "string");
     assert_eq!(fallback, "forbidden");
+}
+
+#[cfg(test)]
+#[test]
+fn reserved_local_options_match_the_shell_parser_and_the_help_page() {
+    let parser = include_str!("tool.sh");
+    let mut parser_names: Vec<&str> = Vec::new();
+    for line in parser.lines() {
+        for fragment in line.split("$name == ").skip(1) {
+            let end = fragment
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .unwrap_or(fragment.len());
+            if end > 0 {
+                parser_names.push(&fragment[..end]);
+            }
+        }
+    }
+    if parser.contains("--help)") {
+        parser_names.push("help");
+    }
+    parser_names.sort_unstable();
+    let mut reserved = RESERVED_LOCAL_OPTIONS.to_vec();
+    reserved.sort_unstable();
+    assert_eq!(parser_names, reserved);
+    for name in RESERVED_LOCAL_OPTIONS.into_iter().chain(["size"]) {
+        let desc = serde_json::json!({"inputSchema":{"type":"object","properties":{name:{"type":"string"}}}});
+        let rendered = script(Path::new("oxmcp-tool"), Path::new(DEFAULT_BASH), "t", &desc);
+        let text = std::str::from_utf8(&rendered).unwrap();
+        let reserved = RESERVED_LOCAL_OPTIONS.contains(&name);
+        assert_eq!(
+            text.contains(&format!("-- --{name} (optional)")),
+            reserved,
+            "unexpected double-dash prefix for --{name}"
+        );
+        assert!(
+            text.contains(&format!("--{name} (optional)")),
+            "missing --{name} (optional)"
+        );
+    }
 }
