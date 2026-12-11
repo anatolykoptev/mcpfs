@@ -109,6 +109,100 @@ jobs:
           gh release upload "$TAG" "dist/${name}.tar.gz" "dist/${name}.tar.gz.sha256" \
             --repo "$GITHUB_REPOSITORY" --clobber
 
+  # Publishes the crates and the npm wrapper once every release archive is uploaded (the npm
+  # package downloads them on install). Trusted Publishing on both registries: a short-lived
+  # OIDC credential, no registry token stored in GitHub. The trusted publisher on crates.io and
+  # npmjs.com names this workflow file (release-build.yml) and the `release` environment.
+  publish-registries:
+    name: Publish to crates.io and npm
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write      # OIDC token for crates.io and npm Trusted Publishing
+    concurrency:
+      group: publish-registries
+      cancel-in-progress: false
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Derive the version from the tag
+        run: |
+          printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            || { echo "tag $TAG is not vX.Y.Z" >&2; exit 1; }
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Checkout the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The tag is the single source of the version; both manifests must already carry it
+      # (release-please bumps them in the release PR).
+      - name: Check the manifests carry the tag's version
+        run: |
+          cargo_v=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p}' Cargo.toml)
+          npm_v=$(python3 -I -c 'import json;print(json.load(open("npm/package.json"))["version"])')
+          test "$cargo_v" = "$VERSION" || { echo "Cargo.toml $cargo_v != tag $VERSION" >&2; exit 1; }
+          test "$npm_v" = "$VERSION" || { echo "npm/package.json $npm_v != tag $VERSION" >&2; exit 1; }
+          for dep in oxmcp-ioctl oxmcp-tool oxmcp-vfs; do
+            grep -Eq "^$dep = \{ path = \"[^\"]*\", version = \"$VERSION\" \}" Cargo.toml \
+              || { echo "$dep dependency version != $VERSION" >&2; exit 1; }
+          done
+
+      - name: Install Rust 1.100.1
+        # dtolnay/rust-toolchain has no release tags beyond v1; pinned to master head 2026-11-15.
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.100.1
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev
+
+      - name: Authenticate to crates.io
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      # Dependency order. A crate already on the registry at this version (a re-run) is skipped.
+      - name: Publish crates
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: |
+          publish() {
+            if out=$("$@" 2>&1); then printf '%s\n' "$out"; return 0; fi
+            printf '%s\n' "$out" >&2
+            printf '%s' "$out" | grep -q 'already exists' || return 1
+            echo "already published, skipping"
+          }
+          publish cargo publish --locked --manifest-path third_party/nfs3_server/Cargo.toml
+          for crate in oxmcp-vfs oxmcp-ioctl oxmcp-tool oxmcp; do
+            publish cargo publish --locked -p "$crate"
+          done
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      # Trusted Publishing needs npm 11.5.1 or newer.
+      - name: Check npm supports Trusted Publishing
+        run: |
+          npm --version
+          node -e 'const [a,b,c]=process.argv[1].split(".").map(Number);process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$(npm --version)"
+
+      - name: Publish to npm
+        working-directory: npm
+        run: |
+          if [ "$(npm view "oxmcp@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+            echo "oxmcp@$VERSION is already on npm, skipping"
+          else
+            npm publish --access public
+          fi
+
   # Points the Homebrew tap at the release the matrix just published. Runs only when every
   # build job succeeded, so the tap never names a release with a missing tarball.
   bump-formula:
