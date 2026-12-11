@@ -25,6 +25,7 @@ include = [
     "src/*",
     "Cargo.toml",
     "LICENSE",
+    "MODIFICATIONS.md",
     "README.md",
 ]
 publish = true
