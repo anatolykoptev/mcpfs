@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -241,37 +240,23 @@ impl Server {
         Ok(server)
     }
 
+    /// Whether the server sends a bearer token: `token` is what `bearer_token` resolved.
+    fn sends_credential(&self, token: &Result<Option<String>>) -> bool {
+        self.token_source_count() > 0 || !matches!(token, Ok(None))
+    }
+
     // No cache directory (the library default), no readable working directory, or a
-    // credential with no stable value (a helper command's output): the server mounts
-    // without a cache. `token` is what `bearer_token` resolved.
-    fn cache(&self, token: Option<&str>) -> Option<Cache> {
+    // server that sends a credential: the server mounts without a cache.
+    fn cache(&self, token: &Result<Option<String>>) -> Option<Cache> {
+        if self.sends_credential(token) {
+            return None;
+        }
         let dir = self.cache_dir.clone()?;
         let cwd = std::env::current_dir().ok()?;
-        let credential = if self.token_command.is_some() {
-            return None;
-        } else if let Some(read) = self.token_file_digest() {
-            Some(read.ok()?)
-        } else {
-            token.map(|token| Sha256::digest(token.as_bytes()).to_vec())
-        };
         Some(Cache {
             dir,
-            key: catalog_cache::key(&self.uri, &self.command, Some(&cwd), credential.as_deref()),
+            key: catalog_cache::key(&self.uri, &self.command, Some(&cwd)),
         })
-    }
-
-    #[cfg(unix)]
-    fn token_file_digest(&self) -> Option<Result<Vec<u8>>> {
-        let file = self.token_file.as_ref()?;
-        Some(
-            file.read()
-                .map(|token| Sha256::digest(token.as_bytes()).to_vec()),
-        )
-    }
-
-    #[cfg(not(unix))]
-    fn token_file_digest(&self) -> Option<Result<Vec<u8>>> {
-        None
     }
 
     fn has_token_file(&self) -> bool {
@@ -701,10 +686,7 @@ async fn start_server(
     let name = server.name.clone();
     let label = name.clone().unwrap_or_else(|| "MCP server".into());
     let token = server.bearer_token();
-    let cache = token
-        .as_ref()
-        .ok()
-        .and_then(|token| server.cache(token.as_deref()));
+    let cache = server.cache(&token);
     let replay = cache.as_ref().map(|_| paths.for_replay());
     let live = paths.reservation();
     let (tree, service, outcome) = match connect_server(
@@ -728,13 +710,11 @@ async fn start_server(
             (tree, Some(service), Ok(()))
         }
         Err(error) => {
-            let rejected = mcp::credential_refused(&error);
             let error = redact_endpoint(format!("{error:#}"), &server.uri);
             report(format_args!("{error}"));
             live.release();
             let cached = cache
                 .as_ref()
-                .filter(|_| !rejected)
                 .and_then(|cache| catalog_cache::load(&cache.dir, &cache.key));
             let tree = match (replay, cached) {
                 (Some(paths), Some(recording)) => {

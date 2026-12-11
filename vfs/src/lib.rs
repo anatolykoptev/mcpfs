@@ -1291,36 +1291,24 @@ mod tests {
         mounted
     }
 
-    // The catalog a credential recorded is not replayed for another credential.
+    // A server that sends a credential is never cached: a catalog may differ per credential.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_different_credential_misses_the_catalog_cache() {
-        let dir = tempfile::tempdir().unwrap();
-        let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
-        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
-        write_token(&required, "first-token");
-        write_token(&first, "first-token");
-        write_token(&second, "second-token");
-        let (mut server, uri) = auth_fixture(&required).await;
-        assert!(mounted_tools(&http_cached_args(&cache, &first, &uri)).await);
-        server.kill().await.unwrap();
-        assert!(mounted_tools(&http_cached_args(&cache, &first, &uri)).await);
-        assert!(!mounted_tools(&http_cached_args(&cache, &second, &uri)).await);
-    }
-
-    // A server that rejects the credential is not answered from the cache.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_rejected_credential_is_not_answered_from_the_catalog_cache() {
+    async fn a_server_that_sends_a_credential_keeps_no_catalog_cache() {
         let dir = tempfile::tempdir().unwrap();
         let (cache, required) = (dir.path().join("cache"), dir.path().join("required"));
         let token = dir.path().join("token");
         write_token(&required, "first-token");
         write_token(&token, "first-token");
-        let (_server, uri) = auth_fixture(&required).await;
+        let (mut server, uri) = auth_fixture(&required).await;
         let args = http_cached_args(&cache, &token, &uri);
         assert!(mounted_tools(&args).await);
-        write_token(&required, "rotated-token");
+        let stored = std::fs::read_dir(&cache).map_or(0, Iterator::count);
+        assert_eq!(
+            stored, 0,
+            "a catalog was recorded for an authenticated server"
+        );
+        server.kill().await.unwrap();
         assert!(!mounted_tools(&args).await);
     }
 
