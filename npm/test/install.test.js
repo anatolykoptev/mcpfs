@@ -6,6 +6,8 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
+const https = require('node:https');
+const { EventEmitter } = require('node:events');
 const { spawnSync } = require('node:child_process');
 
 const { get, place, installedBin, libcProblem } = require('../lib/install.js');
@@ -146,6 +148,26 @@ test('the deadline covers the redirect chain', async () => {
       s.close();
     }
   }
+});
+
+test('a redirect to http rejects instead of throwing out of the response callback', async () => {
+  let first = true;
+  const client = {
+    get(url, opts, cb) {
+      if (!first) return https.get(url, opts, cb);
+      first = false;
+      const res = Object.assign(new EventEmitter(), {
+        statusCode: 302,
+        headers: { location: 'http://127.0.0.1:1/b' },
+        resume() {},
+      });
+      setImmediate(() => cb(res));
+      return Object.assign(new EventEmitter(), { destroy() {} });
+    },
+  };
+  await assert.rejects(get('https://127.0.0.1:1/a', { timeoutMs: 5000, client }), {
+    code: 'ERR_INVALID_PROTOCOL',
+  });
 });
 
 test('a download that completes in time resolves with the body', async () => {

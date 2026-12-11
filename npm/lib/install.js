@@ -20,7 +20,7 @@ const VENDOR = path.join(ROOT, 'vendor');
 const REQUIRED = ['oxmcp', 'oxmcp-tool'];
 // The Linux release binaries are built on Ubuntu 22.04 (glibc 2.35); see release-build.yml.
 const GLIBC_FLOOR = [2, 35];
-const DEFAULT_TIMEOUT_MS = 120000;
+const DOWNLOAD_TIMEOUT_MS = 120000;
 
 const TARGETS = {
   'darwin-arm64': 'aarch64-apple-darwin',
@@ -94,13 +94,8 @@ function installedBin(dirs = candidates()) {
   return dir ? path.join(dir, 'oxmcp') : null;
 }
 
-function downloadTimeoutMs() {
-  const v = Number(process.env.OXMCP_DOWNLOAD_TIMEOUT_MS);
-  return Number.isFinite(v) && v > 0 ? v : DEFAULT_TIMEOUT_MS;
-}
-
 // GET with one deadline for the whole exchange, redirects included.
-function get(url, { timeoutMs = downloadTimeoutMs(), client = https, redirects = 5 } = {}) {
+function get(url, { timeoutMs = DOWNLOAD_TIMEOUT_MS, client = https, redirects = 5 } = {}) {
   return new Promise((resolve, reject) => {
     let req;
     let done = false;
@@ -116,25 +111,30 @@ function get(url, { timeoutMs = downloadTimeoutMs(), client = https, redirects =
       timeoutMs,
     );
     const step = (u, left) => {
-      req = client.get(u, { headers: { 'user-agent': `oxmcp-npm/${pkg.version}` } }, (res) => {
-        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          res.resume();
-          if (left === 0) return finish(reject, new Error(`too many redirects fetching ${url}`));
-          return step(new URL(res.headers.location, u).href, left - 1);
-        }
-        if (res.statusCode !== 200) {
-          res.resume();
-          return finish(reject, new Error(`GET ${u} failed: HTTP ${res.statusCode}`));
-        }
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => finish(resolve, Buffer.concat(chunks)));
-        res.on('error', (e) => finish(reject, e));
-        res.on('close', () =>
-          finish(reject, new Error(`connection closed before ${u} was fully received`)),
-        );
-      });
-      req.on('error', (e) => finish(reject, e));
+      // client.get throws on a redirect to a scheme the client does not speak (https to http).
+      try {
+        req = client.get(u, { headers: { 'user-agent': `oxmcp-npm/${pkg.version}` } }, (res) => {
+          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            res.resume();
+            if (left === 0) return finish(reject, new Error(`too many redirects fetching ${url}`));
+            return step(new URL(res.headers.location, u).href, left - 1);
+          }
+          if (res.statusCode !== 200) {
+            res.resume();
+            return finish(reject, new Error(`GET ${u} failed: HTTP ${res.statusCode}`));
+          }
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => finish(resolve, Buffer.concat(chunks)));
+          res.on('error', (e) => finish(reject, e));
+          res.on('close', () =>
+            finish(reject, new Error(`connection closed before ${u} was fully received`)),
+          );
+        });
+        req.on('error', (e) => finish(reject, e));
+      } catch (e) {
+        finish(reject, e);
+      }
     };
     step(url, redirects);
   });
