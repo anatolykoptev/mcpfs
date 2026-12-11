@@ -316,6 +316,26 @@ fn print_matches<'a>(
     Ok(true)
 }
 
+fn parse_row(text: &str) -> Result<(String, String, String)> {
+    let values: Vec<Value> =
+        serde_json::from_str(text).context("invalid mounted search catalog")?;
+    let mut fields = Vec::with_capacity(values.len());
+    for value in values {
+        fields.push(
+            value
+                .as_str()
+                .context("invalid mounted search catalog")?
+                .to_owned(),
+        );
+    }
+    let mut fields = fields.into_iter();
+    match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(path), Some(searchable), None, None) => Ok((path, searchable, String::new())),
+        (Some(path), Some(searchable), Some(summary), None) => Ok((path, searchable, summary)),
+        _ => bail!("invalid mounted search catalog"),
+    }
+}
+
 pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
     run_with(
         args,
@@ -327,9 +347,7 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
             let mut rows = Vec::new();
             while catalog.read_line(&mut line)? != 0 {
                 if line.starts_with(ROW) {
-                    let (path, searchable, summary): (String, String, String) =
-                        serde_json::from_str(&line[1..])
-                            .context("invalid mounted search catalog")?;
+                    let (path, searchable, summary) = parse_row(&line[1..])?;
                     let namespace = path.split('/').next().unwrap_or_default().to_owned();
                     rows.push((namespace, path, searchable, summary));
                 }
@@ -477,6 +495,47 @@ mod tests {
         let mut out = Vec::new();
         assert!(run_index(&index, &["--tools".into()], &mut out).unwrap());
         assert_eq!(String::from_utf8(out).unwrap(), "tools/beta\n");
+    }
+
+    #[test]
+    fn search_catalog_rows_accept_the_two_and_three_field_shapes() {
+        assert_eq!(
+            parse_row(r#"["tools/example","example"]"#).unwrap(),
+            (
+                "tools/example".to_owned(),
+                "example".to_owned(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            parse_row(r#"["tools/my tool","my tool searchable text"]"#).unwrap(),
+            (
+                "tools/my tool".to_owned(),
+                "my tool searchable text".to_owned(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            parse_row(r#"["tools/example","example\u0000extra searchable","A summary"]"#).unwrap(),
+            (
+                "tools/example".to_owned(),
+                "example\0extra searchable".to_owned(),
+                "A summary".to_owned()
+            )
+        );
+        for text in [
+            r#"["only"]"#,
+            r#"["a","b","c","d"]"#,
+            "{}",
+            r#"["a","b",1]"#,
+            "not json",
+        ] {
+            let error = parse_row(text).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid mounted search catalog"),
+                "{text}: {error}"
+            );
+        }
     }
 
     #[test]
