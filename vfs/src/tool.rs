@@ -417,19 +417,24 @@ fn executable_help_uses_the_same_header_and_option_fallback_as_the_bash_script()
 fn reserved_option_candidates() -> std::collections::BTreeSet<String> {
     use std::collections::BTreeSet;
 
-    let mut candidates = BTreeSet::new();
-    let mut word = String::new();
-    for byte in include_str!("tool.sh").bytes() {
-        let continues =
-            !word.is_empty() && (byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
-        if continues || (word.is_empty() && byte.is_ascii_alphabetic()) {
-            word.push(byte as char);
-        } else if !word.is_empty() {
-            candidates.insert(std::mem::take(&mut word));
-        }
+    let script = include_str!("tool.sh");
+    // Local options are declared as `$name == <name>`; the only case pattern
+    // dispatched before the delimiter is `--` itself.
+    for line in script.lines().map(str::trim_start) {
+        assert!(
+            !line.starts_with("--") || line.starts_with("--)"),
+            "tool.sh dispatches a local option outside the \"$name == <name>\" format: {line}"
+        );
     }
-    if !word.is_empty() {
-        candidates.insert(word);
+    let mut candidates = BTreeSet::new();
+    const DECLARATION: &str = "$name == ";
+    for (start, _) in script.match_indices(DECLARATION) {
+        let name: String = script[start + DECLARATION.len()..]
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+            .map(char::from)
+            .collect();
+        candidates.insert(name);
     }
     candidates.extend(RESERVED_LOCAL_OPTIONS.iter().map(|name| (*name).to_owned()));
     candidates
