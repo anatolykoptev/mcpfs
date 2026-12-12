@@ -682,10 +682,10 @@ fn reserved_local_options_are_exactly_the_ones_the_generated_tool_handles_itself
         .collect();
     let desc = json!({"inputSchema":{"type":"object","properties":properties}});
     let rendered = script(Path::new("/a b/c'd"), Path::new(DEFAULT_BASH), "t", &desc);
-    let mut handled_locally = std::collections::BTreeSet::new();
     for name in &candidates {
         let flag = format!("--{name}");
         let joined = format!("{flag}=true");
+        let expected_local = RESERVED_LOCAL_OPTIONS.contains(&name.as_str());
         for args in [[flag.as_str(), "true"].as_slice(), &[joined.as_str()]] {
             let output = shell_script(&rendered, args);
             if args == ["--help=true"] {
@@ -699,17 +699,12 @@ fn reserved_local_options_are_exactly_the_ones_the_generated_tool_handles_itself
             }
             let stdout = std::str::from_utf8(&output.stdout).unwrap();
             let words: Vec<_> = stdout.split_terminator('\0').collect();
-            if !words.ends_with(&["--fields", name, "string", "true"]) {
-                handled_locally.insert(name.clone());
-            }
+            assert_eq!(
+                words.ends_with(&["--fields", name, "string", "true"]),
+                !expected_local,
+                "{args:?}: --{name} {} reach the driver as a --fields entry, driver received: {words:?}",
+                if expected_local { "must not" } else { "must" }
+            );
         }
     }
-    let reserved: std::collections::BTreeSet<_> = RESERVED_LOCAL_OPTIONS
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(
-        handled_locally, reserved,
-        "handled locally: {handled_locally:?}, reserved: {reserved:?}"
-    );
 }
