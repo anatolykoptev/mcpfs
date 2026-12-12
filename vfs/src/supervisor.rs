@@ -26,7 +26,13 @@ pub(crate) enum Phase {
 
 pub(crate) struct Snapshot {
     pub(crate) phase: Phase,
-    #[cfg_attr(test, expect(dead_code, reason = "read by the status surface that consumes the supervisor (#43)"))]
+    #[cfg_attr(
+        test,
+        expect(
+            dead_code,
+            reason = "read by the status surface that consumes the supervisor (#43)"
+        )
+    )]
     pub(crate) since: SystemTime,
     pub(crate) failure: Option<String>,
 }
