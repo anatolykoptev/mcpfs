@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use futures::future::BoxFuture;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 /// The connected thing a supervisor keeps alive.
 pub(crate) trait Link: Send + Sync + 'static {
@@ -95,7 +95,7 @@ struct State<L: Link> {
     failure: Option<String>,
     link: Option<Arc<L>>,
     attempt: Option<Arc<Attempt<L>>>,
-    stopping: bool,
+    shutdown: Option<watch::Receiver<bool>>,
     leases: usize,
 }
 
@@ -107,7 +107,7 @@ enum Action<L: Link> {
 
 pub(crate) struct Supervisor<L: Link> {
     connect: Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<L>, String>> + Send + Sync>,
-    state: Mutex<State<L>>,
+    state: Arc<Mutex<State<L>>>,
 }
 
 impl<L: Link> Supervisor<L> {
@@ -122,15 +122,15 @@ impl<L: Link> Supervisor<L> {
         };
         Arc::new(Self {
             connect,
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 phase,
                 since: SystemTime::now(),
                 failure: None,
                 link: running,
                 attempt: None,
-                stopping: false,
+                shutdown: None,
                 leases: 0,
-            }),
+            })),
         })
     }
 
@@ -139,7 +139,7 @@ impl<L: Link> Supervisor<L> {
     pub(crate) async fn lease(self: &Arc<Self>) -> Result<Lease<L>, NotRunning> {
         let attempt = {
             let mut state = self.state.lock().unwrap();
-            if state.stopping {
+            if state.shutdown.is_some() {
                 return Err(NotRunning::new("shutting down"));
             }
             if let Some(link) = state.link.clone() {
@@ -170,7 +170,7 @@ impl<L: Link> Supervisor<L> {
         };
         // The attempt's link is held only while this same lock section still finds it running.
         let mut state = self.state.lock().unwrap();
-        if state.stopping {
+        if state.shutdown.is_some() {
             return Err(NotRunning::new("shutting down"));
         }
         let held = state
@@ -198,26 +198,38 @@ impl<L: Link> Supervisor<L> {
 
     /// Waits for a start in flight, then stops the link. Later leases fail with "shutting down".
     pub(crate) async fn shutdown(&self) {
-        let attempt = {
+        let mut completion = {
             let mut state = self.state.lock().unwrap();
-            if state.stopping {
-                return;
+            if let Some(completion) = &state.shutdown {
+                completion.clone()
+            } else {
+                let (finished, completion) = watch::channel(false);
+                state.shutdown = Some(completion.clone());
+                state.phase = Phase::Stopping;
+                state.since = SystemTime::now();
+                let attempt = state.attempt.clone();
+                let shared_state = Arc::clone(&self.state);
+                tokio::spawn(async move {
+                    if let Some(attempt) = attempt {
+                        // The start task handles the outcome, including stopping a late link.
+                        let _ = attempt.result().await;
+                    }
+                    let link = shared_state.lock().unwrap().link.take();
+                    if let Some(link) = link {
+                        link.stop().await;
+                    }
+                    let mut state = shared_state.lock().unwrap();
+                    state.phase = Phase::Stopped;
+                    state.since = SystemTime::now();
+                    finished.send_replace(true);
+                });
+                completion
             }
-            state.stopping = true;
-            state.phase = Phase::Stopping;
-            state.since = SystemTime::now();
-            state.attempt.clone()
         };
-        if let Some(attempt) = attempt {
-            attempt.result().await;
-        }
-        let link = self.state.lock().unwrap().link.take();
-        if let Some(link) = link {
-            link.stop().await;
-        }
-        let mut state = self.state.lock().unwrap();
-        state.phase = Phase::Stopped;
-        state.since = SystemTime::now();
+        completion
+            .wait_for(|finished| *finished)
+            .await
+            .expect("the shutdown task marks completion before dropping its sender");
     }
 
     // The attempt runs in a spawned task so that dropping a waiting caller cannot cancel it.
@@ -231,13 +243,13 @@ impl<L: Link> Supervisor<L> {
                 match outcome {
                     Err(detail) => {
                         state.failure = Some(detail.clone());
-                        if !state.stopping {
+                        if state.shutdown.is_none() {
                             state.phase = Phase::Stopped;
                             state.since = SystemTime::now();
                         }
                         Action::Fail(detail)
                     }
-                    Ok(link) if state.stopping => Action::StopNew(link),
+                    Ok(link) if state.shutdown.is_some() => Action::StopNew(link),
                     Ok(link) => {
                         state.link = Some(link.clone());
                         state.phase = Phase::Running;
@@ -511,6 +523,30 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(link.stops.load(Ordering::Relaxed), 1);
         assert_eq!(supervisor.snapshot().failure, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_continues_when_the_first_caller_is_dropped() {
+        let link = FakeLink::with_stop_delay(Duration::from_secs(4));
+        let (calls, connect) = scripted_connect(vec![]);
+        let supervisor = Supervisor::new(connect, Some(Arc::clone(&link)));
+
+        let mut first = Box::pin(supervisor.shutdown());
+        assert!(first.as_mut().now_or_never().is_none());
+        tokio::task::yield_now().await;
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopping);
+        drop(first);
+
+        let mut second = Box::pin(supervisor.shutdown());
+        assert!(second.as_mut().now_or_never().is_none());
+        assert_eq!(link.stops.load(Ordering::Relaxed), 0);
+
+        tokio::time::timeout(Duration::from_secs(8), second)
+            .await
+            .expect("shutdown must finish after the first caller dropped");
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
+        assert_eq!(link.stops.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test(start_paused = true)]
