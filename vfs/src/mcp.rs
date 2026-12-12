@@ -2395,8 +2395,7 @@ if mode >= 3:
             input,
             json!({
                 "version": 1, "event": "tools/call", "server": "fixture",
-                "tool": "do_stuff", "arguments": {"foo": 1},
-                "uid": unsafe { libc::geteuid() }, "user": null
+                "tool": "do_stuff", "arguments": {"foo": 1}
             })
         );
         let denied = vfs.invoke(&view, ino, fh, arguments(2)).await.unwrap();
@@ -2455,52 +2454,6 @@ if mode >= 3:
         sessions.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn shared_users_tool_calls_carry_the_caller_in_policy_input() {
-        let dir = tempfile::tempdir().unwrap();
-        let policy = crate::helper_process::python_helper(
-            dir.path(),
-            "import json, sys\nfrom pathlib import Path\ncall = json.load(sys.stdin)\n(Path(__file__).parent / 'input').write_text(json.dumps(call))\n",
-        );
-        let shared_uid = unsafe { libc::geteuid() } + 1000;
-        let mut args = vec![
-            "--policy-command".into(),
-            policy.into(),
-            "--share-user".into(),
-            shared_uid.to_string().into(),
-            "unused-mount".into(),
-            "--server".into(),
-            "fixture".into(),
-            "stdio://".into(),
-            "--command".into(),
-        ];
-        args.extend(server_command(""));
-        let (_, servers, _, share_users) = crate::parse_mount(&args).unwrap();
-        let mut options = crate::MountOptions::posix("oxmcp-tool");
-        options.share_users = share_users;
-        let (vfs, sessions) = crate::Vfs::connect(servers, options, None).await.unwrap();
-        let view = vfs.view();
-        let server = vfs.lookup(&view, ROOT, "fixture".as_ref()).unwrap().ino;
-        let tools = vfs.lookup(&view, server, "tools".as_ref()).unwrap().ino;
-        let ino = vfs.lookup(&view, tools, "do_stuff".as_ref()).unwrap().ino;
-        let fh = vfs.open(&view, ino).await.unwrap().fh;
-
-        let caller = crate::Caller {
-            uid: shared_uid,
-            user: Some("alice".into()),
-        };
-        let output = vfs
-            .invoke_as(&view, ino, fh, Map::new(), caller)
-            .await
-            .unwrap();
-        assert_eq!(output.status, ToolStatus::Json);
-        let input: Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join("input")).unwrap()).unwrap();
-        assert_eq!(input["uid"], shared_uid);
-        assert_eq!(input["user"], "alice");
-        vfs.release(ino, fh);
-        sessions.shutdown().await.unwrap();
-    }
     #[tokio::test]
     async fn a_server_answering_an_older_protocol_version_is_mounted() {
         for ceiling in ["2025-11-25", "2025-06-18"] {

@@ -40,12 +40,19 @@ tokio::task_local! {
     /// one view.
     static REQUEST_VIEW: Arc<View>;
     /// The authorized caller of the NFS call being served, for tool-call policy input.
-    static CALLER: Option<oxmcp_vfs::Caller>;
+    static CALLER: u32;
 }
 
 /// The caller of the request being served, established by `authorize`.
-pub(crate) fn request_caller() -> Option<oxmcp_vfs::Caller> {
-    CALLER.try_with(Clone::clone).ok().flatten()
+pub(super) fn request_uid() -> Option<u32> {
+    CALLER.try_with(|uid| *uid).ok()
+}
+
+pub(super) fn request_caller() -> Option<oxmcp_vfs::Caller> {
+    request_uid().map(|uid| oxmcp_vfs::Caller {
+        uid,
+        user: oxmcp_vfs::user_name(uid),
+    })
 }
 
 struct Snapshot {
@@ -643,28 +650,26 @@ impl NfsReadFileSystem for NfsAdapter {
         ROOT.into()
     }
 
-    fn scope_request<F>(&self, request: F) -> impl Future<Output = F::Output> + Send
+    fn scope_request<F>(
+        &self,
+        auth: &auth_unix,
+        request: F,
+    ) -> impl Future<Output = F::Output> + Send
     where
         F: Future + Send,
     {
-        let caller = self.0.calls.take_caller();
+        let uid = auth.uid;
         REQUEST_VIEW.scope(self.0.take_view(), async move {
-            match caller {
-                Some(caller) => CALLER.scope(Some(caller), request).await,
-                None => request.await,
+            if self.0.calls.sharing() {
+                CALLER.scope(uid, request).await
+            } else {
+                request.await
             }
         })
     }
 
     fn authorize(&self, auth: Option<&auth_unix>) -> bool {
-        let Some(auth) = auth else {
-            return false;
-        };
-        let Some(caller) = self.0.calls.caller(auth.uid, &auth.gids) else {
-            return false;
-        };
-        self.0.calls.set_caller(caller);
-        true
+        auth.is_some_and(|auth| self.0.calls.authorize(auth))
     }
 
     async fn lookup(
@@ -1062,37 +1067,99 @@ mod tests {
         (Arc::new(Adapter::new(vfs, share_users).unwrap()), sessions)
     }
 
-    /// The production line is `authorize`: it must admit the owner and every shared uid and
-    /// reject everyone else.
     #[tokio::test]
-    async fn authorize_admits_the_owner_and_shared_users_and_rejects_the_rest() {
+    async fn mount_sharing_controls_access_and_tool_policy_identity() {
         use nfs3_server::vfs::NfsReadFileSystem;
+        use std::os::unix::fs::PermissionsExt;
+
+        let uid = |name: &str| -> u32 {
+            let output = std::process::Command::new("/usr/bin/id")
+                .args(["-u", name])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
         // SAFETY: geteuid takes no arguments.
         let owner = unsafe { libc::geteuid() };
-        let first = owner.saturating_add(1000);
-        let second = owner.saturating_add(2000);
-        let stranger = owner.saturating_add(3000);
+        let first = uid("daemon");
+        let second = uid("nobody");
+        let stranger = owner.wrapping_add(1000);
+        let policy_dir = tempfile::tempdir().unwrap();
+        let policy = policy_dir.path().join("policy");
+        std::fs::write(&policy, "#!/bin/sh\ncat > \"$0.input\"\n").unwrap();
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let (adapter, sessions) = adapter_with_share(&[
+            "--policy-command",
+            policy.to_str().unwrap(),
             "--share-user",
-            &first.to_string(),
+            "daemon",
             "--share-user",
             &second.to_string(),
         ])
         .await;
         let nfs = NfsAdapter(adapter.clone());
         assert!(nfs.authorize(Some(&auth(owner))));
-        assert!(nfs.authorize(Some(&auth(first))));
-        assert!(nfs.authorize(Some(&auth(second))));
         assert!(nfs.authorize(Some(&auth(0))));
         assert!(!nfs.authorize(Some(&auth(stranger))));
         assert!(!nfs.authorize(None));
+        let mut previous = None;
+        for (user, uid) in [("daemon", first), ("nobody", second)] {
+            let credential = auth(uid);
+            assert!(nfs.authorize(Some(&credential)), "uid {uid}");
+            let handle = nfs
+                .scope_request(&credential, async {
+                    let server = adapter.lookup_id(ROOT, b"fixture").await.unwrap();
+                    let tools = adapter.lookup_id(server, b"tools").await.unwrap();
+                    let tool = adapter.lookup_id(tools, b"do_stuff").await.unwrap();
+                    let attrs = nfs.getattr(&tool.into()).await.unwrap();
+                    assert_eq!(attrs.mode, 0o500);
+                    assert_eq!(attrs.uid, owner);
+                    let (_, script, _) = adapter.read_id(tool, 0, 8192).await.unwrap();
+                    assert!(script.starts_with(b"#!"));
+
+                    if let Some(previous) = previous {
+                        assert_eq!(
+                            adapter.lookup_id(previous, b"run.1").await.unwrap_err(),
+                            nfsstat3::NFS3ERR_ACCES
+                        );
+                    }
+                    let name = OpenName { tool, nonce: 1 }.encode();
+                    let call = adapter
+                        .lookup_id(DIRECTORY_ID, name.as_bytes())
+                        .await
+                        .unwrap();
+                    let input = Command::Input(0, br#"{"foo":1}"#.to_vec()).encode();
+                    assert_eq!(
+                        adapter.lookup_id(call, input.as_bytes()).await.unwrap(),
+                        ACK_ID
+                    );
+                    assert_eq!(adapter.lookup_id(call, b"run.1").await.unwrap(), ACK_ID);
+                    assert_eq!(adapter.lookup_id(call, b"wait.0").await.unwrap(), ACK_ID);
+                    let result = adapter.lookup_id(call, b"result").await.unwrap();
+                    let (_, bytes, _) = adapter.read_id(result, 0, 8192).await.unwrap();
+                    assert!(bytes.ends_with(br#"{"foo":1}"#), "{bytes:?}");
+                    call
+                })
+                .await;
+            previous = Some(handle);
+
+            let input = std::fs::read(policy.with_extension("input")).unwrap();
+            let event: serde_json::Value = serde_json::from_slice(&input).unwrap();
+            assert_eq!(event["uid"], uid);
+            assert_eq!(event["user"], user);
+        }
         adapter.shutdown();
         sessions.shutdown().await.unwrap();
 
-        // Without --share-user, a would-be shared uid is denied.
         let (adapter, sessions) = adapter_with_share(&[]).await;
         let nfs = NfsAdapter(adapter.clone());
+        assert!(nfs.authorize(Some(&auth(owner))));
         assert!(!nfs.authorize(Some(&auth(first))));
         adapter.shutdown();
         sessions.shutdown().await.unwrap();

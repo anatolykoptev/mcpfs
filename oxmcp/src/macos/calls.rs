@@ -25,6 +25,7 @@ struct State {
 }
 
 struct Session {
+    uid: Option<u32>,
     name: OpenName,
     ino: u64,
     state: Mutex<State>,
@@ -53,7 +54,6 @@ pub struct Calls {
     slots: Arc<Semaphore>,
     share_users: Option<ShareUsers>,
     owner_uid: u32,
-    caller: Mutex<Option<oxmcp_vfs::Caller>>,
 }
 
 impl Calls {
@@ -70,32 +70,18 @@ impl Calls {
             slots: Arc::new(Semaphore::new(MAX_RUNNING)),
             share_users,
             owner_uid,
-            caller: Mutex::new(None),
         }
     }
 
-    /// The caller of the request being served. With no shared users, only the owner and root
-    /// are admitted; with shared users, the shared set decides.
-    pub fn caller(&self, uid: u32, gids: &[u32]) -> Option<oxmcp_vfs::Caller> {
+    pub fn authorize(&self, auth: &nfs3_server::nfs3_types::rpc::auth_unix) -> bool {
         match &self.share_users {
-            Some(share) => share.caller(uid, gids),
-            None => {
-                if uid != self.owner_uid && uid != 0 {
-                    return None;
-                }
-                Some(oxmcp_vfs::Caller { uid, user: None })
-            }
+            Some(share) => share.authorize(auth.uid, auth.gid, &auth.gids),
+            None => auth.uid == self.owner_uid || auth.uid == 0,
         }
     }
 
-    /// Remember the authorized caller for this request's tool calls.
-    pub fn set_caller(&self, caller: oxmcp_vfs::Caller) {
-        *self.caller.lock().unwrap() = Some(caller);
-    }
-
-    /// Take the caller established by `authorize` for the request being served.
-    pub fn take_caller(&self) -> Option<oxmcp_vfs::Caller> {
-        self.caller.lock().unwrap().take()
+    pub fn sharing(&self) -> bool {
+        self.share_users.is_some()
     }
 
     pub fn open(&self, name: OpenName, ino: u64) -> Result<u64, nfsstat3> {
@@ -103,10 +89,11 @@ impl Calls {
         if table.closing {
             return Err(NFS3ERR_IO);
         }
+        let uid = super::nfs::request_uid();
         if let Some((&id, _)) = table
             .sessions
             .iter()
-            .find(|(_, session)| session.name == name)
+            .find(|(_, session)| session.uid == uid && session.name == name)
         {
             return Ok(id);
         }
@@ -118,6 +105,7 @@ impl Calls {
         table.sessions.insert(
             id,
             Arc::new(Session {
+                uid,
                 name,
                 ino,
                 state: Mutex::new(State {
@@ -143,6 +131,13 @@ impl Calls {
             .get(&id)
             .cloned()
             .ok_or(NFS3ERR_STALE)
+            .and_then(|session| {
+                if session.uid == super::nfs::request_uid() {
+                    Ok(session)
+                } else {
+                    Err(NFS3ERR_ACCES)
+                }
+            })
     }
 
     pub fn check_dir(&self, id: u64) -> Result<(), nfsstat3> {
@@ -159,6 +154,11 @@ impl Calls {
         let mut table = self.table.lock().unwrap();
         if id <= ACK_ID || id >= table.next_id || Self::is_result(id) {
             return Err(NFS3ERR_STALE);
+        }
+        if let Some(session) = table.sessions.get(&id)
+            && session.uid != super::nfs::request_uid()
+        {
+            return Err(NFS3ERR_ACCES);
         }
         if let Some(session) = table.sessions.remove(&id) {
             session.close(&mut session.state.lock().unwrap());
@@ -329,8 +329,8 @@ async fn invoke(
         return Packet::error(UNAVAILABLE);
     };
     let fh = opened.fh;
-    let result = if let Some(caller) = caller {
-        vfs.invoke_cancellable_into_as(
+    let result = vfs
+        .invoke_cancellable_into(
             &view,
             ino,
             fh,
@@ -340,19 +340,7 @@ async fn invoke(
             OutputBuffer::new(budget),
             caller,
         )
-        .await
-    } else {
-        vfs.invoke_cancellable_into(
-            &view,
-            ino,
-            fh,
-            arguments,
-            cancelled,
-            reservation,
-            OutputBuffer::new(budget),
-        )
-        .await
-    };
+        .await;
     vfs.release(ino, fh);
     result.map_or_else(
         |_| Packet::error(UNAVAILABLE),

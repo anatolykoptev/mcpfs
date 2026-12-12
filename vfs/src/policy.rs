@@ -25,7 +25,9 @@ struct ToolCall<'a> {
     server: Option<&'a str>,
     tool: &'a str,
     arguments: &'a Map<String, Value>,
-    uid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     user: Option<&'a str>,
 }
 
@@ -67,7 +69,7 @@ impl CommandPolicy {
             server: self.server_names[server].as_deref(),
             tool,
             arguments,
-            uid: caller.map_or(0, |caller| caller.uid),
+            uid: caller.map(|caller| caller.uid),
             user: caller.and_then(|caller| caller.user.as_deref()),
         };
         let mut input = BoundedInput(Vec::new());

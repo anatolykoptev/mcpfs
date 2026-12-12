@@ -603,24 +603,22 @@ fn parse_mount_options<'a>(
     let mut policy = None;
     let mut policy_timeout = None;
     let mut cache_dir = None;
-    let mut share_users = Vec::new();
-    let mut share_groups = Vec::new();
+    let mut sharing = ShareOptions::default();
     let args = leading_options(
         args,
         &mut timeout,
         &mut policy,
         &mut policy_timeout,
         &mut cache_dir,
-        &mut share_users,
-        &mut share_groups,
+        &mut sharing,
         deprecated,
     )?;
-    let share = if share_users.is_empty() && share_groups.is_empty() {
+    let share = if sharing.users.is_empty() && sharing.groups.is_empty() {
         None
     } else {
         Some(crate::share::parse_share_users(
-            &share_users,
-            &share_groups,
+            &sharing.users,
+            &sharing.groups,
         )?)
     };
     ensure!(
@@ -2441,7 +2439,7 @@ mod tests {
         let (cancel, cancelled) = watch::channel(());
         cancel.send_replace(());
         let captured = crate::Captured::start();
-        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
         let started = start_server(
             servers.pop().unwrap(),
@@ -2464,7 +2462,7 @@ mod tests {
             .into();
         let (_cancel, cancelled) = watch::channel(());
         let captured = crate::Captured::start();
-        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
         let started = start_server(
             servers.pop().unwrap(),

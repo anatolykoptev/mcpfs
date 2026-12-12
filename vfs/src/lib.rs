@@ -40,7 +40,7 @@ use crate::tree::{Kind, MIME, Node};
 pub use live::View;
 pub use search::{run as search_script, run_index as search_index};
 pub use session::{Server, Sessions, apply_default_cache_dir, parse_mount, take_token_env};
-pub use share::{Caller, ShareUsers};
+pub use share::{Caller, ShareUsers, user_name};
 pub use tool::{Descriptor, SearchRow, input as tool_input};
 
 pub const ROOT: u64 = tree::ROOT;
@@ -59,9 +59,8 @@ directory.
 --tool-timeout is a deprecated alias of --request-timeout.
 --policy-command reads each tool call as JSON on stdin. Exit status 0 allows it.
 --policy-timeout SECONDS sets its time limit, up to 300 seconds (default 5).
---share-user USER gives a local user (name or uid) the same read and execute access the
-mounting user has; repeat it to share with several users.
---share-group GROUP gives every member of a local group the same access; repeatable.
+On macOS, repeat --share-user USER (local name or uid) or --share-group GROUP
+(local name or gid) before the mount arguments to grant read, execute and tool-call access.
 --bearer-token-file PATH (Linux and macOS) reads the token from a file (mode 0600, owned by the
 running user) on every request, so a rotated token needs no remount. Prefer it to
 --bearer-token-env: an environment variable is inherited by every child process and readable
@@ -206,7 +205,6 @@ pub struct MountOptions {
     pub request_timeout: Duration,
     pub naming: NamingPolicy,
     pub tools: ToolForm,
-    pub share_users: Option<ShareUsers>,
 }
 
 impl MountOptions {
@@ -216,7 +214,6 @@ impl MountOptions {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             naming: NamingPolicy::Posix,
             tools: ToolForm::bash(helper),
-            share_users: None,
         }
     }
 
@@ -226,7 +223,6 @@ impl MountOptions {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             naming: NamingPolicy::Windows,
             tools: ToolForm::Executable(image),
-            share_users: None,
         }
     }
 }
@@ -381,7 +377,6 @@ pub struct Vfs {
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
     policy: Option<policy::CommandPolicy>,
-    share_users: Option<ShareUsers>,
     next: AtomicU64,
     mounted: SystemTime,
 }
@@ -461,7 +456,6 @@ impl Vfs {
             handles: Mutex::default(),
             open_budget,
             policy,
-            share_users: options.share_users,
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         };
@@ -769,8 +763,7 @@ impl Vfs {
         fh: u64,
         arguments: Map<String, Value>,
     ) -> Result<ToolOutput, FsError> {
-        self.invoke_output(view, ino, fh, arguments, None, None)
-            .await
+        self.invoke_output(view, ino, fh, arguments, None).await
     }
 
     /// Invoke an open tool and send MCP cancellation when the adapter closes its handle.
@@ -782,20 +775,7 @@ impl Vfs {
         arguments: Map<String, Value>,
         cancelled: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<ToolOutput, FsError> {
-        self.invoke_output(view, ino, fh, arguments, Some(cancelled), None)
-            .await
-    }
-
-    /// Invoke an open tool on behalf of `caller` (the local user the mount shared with).
-    pub async fn invoke_as(
-        &self,
-        view: &View,
-        ino: u64,
-        fh: u64,
-        arguments: Map<String, Value>,
-        caller: Caller,
-    ) -> Result<ToolOutput, FsError> {
-        self.invoke_output(view, ino, fh, arguments, None, Some(caller))
+        self.invoke_output(view, ino, fh, arguments, Some(cancelled))
             .await
     }
 
@@ -812,6 +792,7 @@ impl Vfs {
         cancelled: tokio::sync::oneshot::Receiver<()>,
         reservation: Option<OwnedSemaphorePermit>,
         writer: W,
+        caller: Option<Caller>,
     ) -> Result<(W, Result<ToolStatus, serde_json::Error>), FsError> {
         self.invoke_inner(
             view,
@@ -821,34 +802,7 @@ impl Vfs {
             Some(cancelled),
             reservation,
             writer,
-            None,
-        )
-        .await?
-        .map_err(|_| FsError::Io)
-    }
-
-    /// Like [`Vfs::invoke_cancellable_into`], with the caller reported to a policy command.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn invoke_cancellable_into_as<W: Write + Send + 'static>(
-        &self,
-        view: &View,
-        ino: u64,
-        fh: u64,
-        arguments: Map<String, Value>,
-        cancelled: tokio::sync::oneshot::Receiver<()>,
-        reservation: Option<OwnedSemaphorePermit>,
-        writer: W,
-        caller: Caller,
-    ) -> Result<(W, Result<ToolStatus, serde_json::Error>), FsError> {
-        self.invoke_inner(
-            view,
-            ino,
-            fh,
-            arguments,
-            Some(cancelled),
-            reservation,
-            writer,
-            Some(caller),
+            caller,
         )
         .await?
         .map_err(|_| FsError::Io)
@@ -861,7 +815,6 @@ impl Vfs {
         fh: u64,
         arguments: Map<String, Value>,
         cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
-        caller: Option<Caller>,
     ) -> Result<ToolOutput, FsError> {
         // Keep serde_json::to_vec's initial capacity for callers that budget it.
         const INITIAL_OUTPUT_CAPACITY: usize = 128;
@@ -874,7 +827,7 @@ impl Vfs {
                 cancelled,
                 None,
                 Vec::with_capacity(INITIAL_OUTPUT_CAPACITY),
-                caller,
+                None,
             )
             .await?
         {
@@ -912,12 +865,6 @@ impl Vfs {
             let status = mcp::write_call_error(&mut writer, message).map(|()| ToolStatus::Error);
             return Ok(Ok((writer, status)));
         };
-        let caller = caller.filter(|_| self.share_users.is_some()).or_else(|| {
-            self.policy.as_ref().map(|_| Caller {
-                uid: crate::share::current_uid(),
-                user: None,
-            })
-        });
         if let Some(policy) = &self.policy {
             let closed = async {
                 if let Some(cancelled) = &mut cancelled {
