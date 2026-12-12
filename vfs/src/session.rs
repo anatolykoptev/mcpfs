@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -723,6 +723,18 @@ struct Started {
     status: ServerStatus,
 }
 
+/// A startup stopped by a cancel signal: not a server failure, so nothing is reported for it.
+#[derive(Debug)]
+struct StartupCancelled;
+
+impl std::fmt::Display for StartupCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("startup cancelled")
+    }
+}
+
+impl std::error::Error for StartupCancelled {}
+
 async fn start_server(
     mut server: Server,
     token_envs: Arc<[String]>,
@@ -759,8 +771,10 @@ async fn start_server(
             (tree, Some(service), Ok(()))
         }
         Err(error) => {
-            let error = redact_endpoint(format!("{error:#}"), &server.uri);
-            report(format_args!("{error}"));
+            let text = redact_endpoint(format!("{error:#}"), &server.uri);
+            if error.downcast_ref::<StartupCancelled>().is_none() {
+                report(format_args!("{text}"));
+            }
             live.release();
             let cached = cache
                 .as_ref()
@@ -789,7 +803,7 @@ async fn start_server(
                 }
                 _ => tree::Tree::empty(bytes, naming)?,
             };
-            (tree, None, Err(error))
+            (tree, None, Err(text))
         }
     };
     Ok(Started {
@@ -824,7 +838,7 @@ async fn connect_server(
     let connect = mcp::connect(&server.uri, &server.command, auth, token_envs);
     let service = tokio::select! {
         biased;
-        _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
+        _ = cancelled.changed() => Err(StartupCancelled.into()),
         result = connect => result.with_context(|| format!("connecting to {label}")),
     }?;
     let source = mcp::Source::live(service.peer().clone())
@@ -844,7 +858,7 @@ async fn connect_server(
     };
     let tree = tokio::select! {
         biased;
-        _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
+        _ = cancelled.changed() => Err(StartupCancelled.into()),
         result = discover => result.with_context(|| format!("discovering {label}")),
     };
     match tree {
@@ -2415,5 +2429,53 @@ mod tests {
         tree::Tree::empty(probe.clone(), NamingPolicy::Posix).unwrap();
         assert_eq!(bytes.remaining(), probe.remaining());
         assert_eq!(shared.remaining_nodes(), nodes);
+    }
+
+    // Mutation: restore the unconditional `report(format_args!("{error}"))` -> the first assertion goes RED.
+    #[tokio::test]
+    async fn startup_cancellation_is_not_reported_as_a_failure() {
+        let cache = tempfile::tempdir().unwrap();
+        let marker = cache.path().join("fail");
+        let args = crate::tests::cached_fixture_args(cache.path(), &marker, "");
+        // The select is biased and polls the cancel first, so a set cancel wins before any connect.
+        let (cancel, cancelled) = watch::channel(());
+        cancel.send_replace(());
+        let captured = crate::Captured::start();
+        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
+        let started = start_server(
+            servers.pop().unwrap(),
+            Arc::from([]),
+            cancelled,
+            &ToolForm::bash("oxmcp-tool"),
+            paths,
+        )
+        .await
+        .unwrap();
+        assert!(captured.lines().is_empty(), "{:?}", captured.lines());
+        let error = started.status.outcome.as_ref().unwrap_err();
+        assert!(error.contains("startup cancelled"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_real_startup_failure_is_reported() {
+        let args: Vec<OsString> = ["stdio://", "/mount", "--", "/nonexistent/oxmcp-test-server"]
+            .map(Into::into)
+            .into();
+        let (_cancel, cancelled) = watch::channel(());
+        let captured = crate::Captured::start();
+        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
+        let started = start_server(
+            servers.pop().unwrap(),
+            Arc::from([]),
+            cancelled,
+            &ToolForm::bash("oxmcp-tool"),
+            paths,
+        )
+        .await
+        .unwrap();
+        assert!(started.status.outcome.is_err());
+        assert_eq!(captured.lines().len(), 1, "{:?}", captured.lines());
     }
 }

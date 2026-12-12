@@ -26,8 +26,6 @@ local_options=true
 while (( $# )); do
   if [[ $local_options == true ]]; then
     case $1 in
-      --help) show_help; exit ;;
-      --help=*) usage_error '--help takes no value.' ;;
       --) local_options=false; shift; continue ;;
     esac
   fi
@@ -42,6 +40,11 @@ while (( $# )); do
   option=${1#--}
   name=${option%%=*}
   [[ -n $name ]] || usage_error 'Expected a name after --.'
+  if [[ $local_options == true && $name == help ]]; then
+    [[ $option != *=* ]] || usage_error '--help takes no value.'
+    show_help
+    exit
+  fi
   if [[ $local_options == true && $name == pretty ]]; then
     [[ -z $pretty ]] || usage_error 'Duplicate option --pretty.'
     pretty=true
