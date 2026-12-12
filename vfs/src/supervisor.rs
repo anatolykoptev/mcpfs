@@ -8,6 +8,7 @@ use std::time::SystemTime;
 
 use futures::future::BoxFuture;
 use tokio::sync::{Notify, watch};
+use tokio_util::sync::CancellationToken;
 
 /// The connected thing a supervisor keeps alive.
 pub(crate) trait Link: Send + Sync + 'static {
@@ -55,6 +56,7 @@ impl std::error::Error for NotRunning {}
 struct Attempt<L: Link> {
     outcome: Mutex<Option<Result<Arc<L>, String>>>,
     done: Notify,
+    cancel: CancellationToken,
 }
 
 impl<L: Link> Attempt<L> {
@@ -62,6 +64,7 @@ impl<L: Link> Attempt<L> {
         Arc::new(Self {
             outcome: Mutex::new(None),
             done: Notify::new(),
+            cancel: CancellationToken::new(),
         })
     }
 
@@ -99,18 +102,13 @@ struct State<L: Link> {
     leases: usize,
 }
 
-enum Action<L: Link> {
-    Fail(String),
-    StopNew(Arc<L>),
-    Install(Arc<L>),
-}
-
 pub(crate) struct Supervisor<L: Link> {
     connect: Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<L>, String>> + Send + Sync>,
     state: Arc<Mutex<State<L>>>,
 }
 
 impl<L: Link> Supervisor<L> {
+    /// The connect future must release partially initialized resources when dropped.
     pub(crate) fn new(
         connect: Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<L>, String>> + Send + Sync>,
         running: Option<Arc<L>>,
@@ -196,7 +194,7 @@ impl<L: Link> Supervisor<L> {
         }
     }
 
-    /// Waits for a start in flight, then stops the link. Later leases fail with "shutting down".
+    /// Cancels a pending connect and waits for link cleanup. Later leases fail with "shutting down".
     pub(crate) async fn shutdown(&self) {
         let mut completion = {
             let mut state = self.state.lock().unwrap();
@@ -208,6 +206,9 @@ impl<L: Link> Supervisor<L> {
                 state.phase = Phase::Stopping;
                 state.since = SystemTime::now();
                 let attempt = state.attempt.clone();
+                if let Some(attempt) = &attempt {
+                    attempt.cancel.cancel();
+                }
                 let shared_state = Arc::clone(&self.state);
                 tokio::spawn(async move {
                     if let Some(attempt) = attempt {
@@ -236,37 +237,46 @@ impl<L: Link> Supervisor<L> {
     fn spawn_start(this: Arc<Self>, attempt: Arc<Attempt<L>>) {
         let connect = Arc::clone(&this.connect);
         tokio::spawn(async move {
-            let outcome = connect().await;
-            let action = {
+            let outcome = tokio::select! {
+                // A ready link must reach stop even when cancellation is also ready.
+                biased;
+                outcome = async { connect().await } => Some(outcome),
+                () = attempt.cancel.cancelled() => None,
+            };
+            let late_link = {
                 let mut state = this.state.lock().unwrap();
-                state.attempt = None;
-                match outcome {
-                    Err(detail) => {
-                        state.failure = Some(detail.clone());
-                        if state.shutdown.is_none() {
-                            state.phase = Phase::Stopped;
-                            state.since = SystemTime::now();
+                if state.shutdown.is_some() {
+                    match outcome {
+                        Some(Ok(link)) => link,
+                        _ => {
+                            attempt.store(Err("shutting down".to_string()));
+                            state.attempt = None;
+                            return;
                         }
-                        Action::Fail(detail)
                     }
-                    Ok(link) if state.shutdown.is_some() => Action::StopNew(link),
-                    Ok(link) => {
-                        state.link = Some(link.clone());
-                        state.phase = Phase::Running;
-                        state.since = SystemTime::now();
-                        state.failure = None;
-                        Action::Install(link)
+                } else {
+                    let outcome = outcome.expect("only shutdown cancels a start");
+                    state.since = SystemTime::now();
+                    match &outcome {
+                        Ok(link) => {
+                            state.link = Some(link.clone());
+                            state.phase = Phase::Running;
+                            state.failure = None;
+                        }
+                        Err(detail) => {
+                            state.phase = Phase::Stopped;
+                            state.failure = Some(detail.clone());
+                        }
                     }
+                    attempt.store(outcome);
+                    state.attempt = None;
+                    return;
                 }
             };
-            match action {
-                Action::Fail(detail) => attempt.store(Err(detail)),
-                Action::StopNew(link) => {
-                    link.stop().await;
-                    attempt.store(Err("shutting down".to_string()));
-                }
-                Action::Install(link) => attempt.store(Ok(link)),
-            }
+            late_link.stop().await;
+            let mut state = this.state.lock().unwrap();
+            attempt.store(Err("shutting down".to_string()));
+            state.attempt = None;
         });
     }
 }
@@ -547,6 +557,30 @@ mod tests {
         assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
         assert_eq!(link.stops.load(Ordering::Relaxed), 1);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_a_pending_connect() {
+        let (started, connecting) = tokio::sync::oneshot::channel();
+        let started = Mutex::new(Some(started));
+        let supervisor = Supervisor::<FakeLink>::new(
+            Arc::new(move || {
+                started.lock().unwrap().take().unwrap().send(()).unwrap();
+                Box::pin(std::future::pending())
+            }),
+            None,
+        );
+        let mut lease = Box::pin(supervisor.lease());
+        assert!(lease.as_mut().now_or_never().is_none());
+        connecting.await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), supervisor.shutdown())
+            .await
+            .expect("shutdown must finish even if connect never completes");
+        assert_eq!(supervisor.snapshot().phase, Phase::Stopped);
+        assert_eq!(supervisor.snapshot().failure, None);
+        let error = lease.await.err().expect("shutdown cancels the lease");
+        assert_eq!(error.to_string(), "server not running: shutting down");
     }
 
     #[tokio::test(start_paused = true)]
