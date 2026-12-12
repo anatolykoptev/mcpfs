@@ -13,6 +13,6 @@ Source is the [crates.io release](https://crates.io/crates/nfs3_server/0.11.1), 
 - Read-only exports validate mutation arguments before returning the procedure-specific ROFS result. Invalid arguments receive RPC GARBAGE_ARGS. Valid arguments never reach a filesystem mutation or file handle lookup on a read-only export.
 - Removed dead commented-out code from the READDIRPLUS and filesystem utility implementations.
 - Connection deadline tests use Tokio's virtual clock.
-- `NfsReadFileSystem::scope_request` wraps the handling of every NFS call (not MOUNT or portmap), so an adapter can give all the steps of one call, such as the parent `getattr`, the `lookup` and the child `getattr` of a LOOKUP, one catalog snapshot. The default runs the call unchanged; `ReadOnlyAdapter` forwards it.
+- `NfsReadFileSystem::scope_request` receives the request credential and wraps the handling of every NFS call (not MOUNT or portmap), so an adapter can give all the steps of one call, such as the parent `getattr`, the `lookup` and the child `getattr` of a LOOKUP, one catalog snapshot. The default runs the call unchanged; `ReadOnlyAdapter` forwards it.
 
 Published to crates.io as `oxmcp-nfs3-server` (library name `nfs3_server`) so that `cargo install oxmcp` works on macOS. Original project: https://github.com/Vaiz/nfs3.

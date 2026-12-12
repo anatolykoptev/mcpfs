@@ -195,6 +195,8 @@ Stop it with `launchctl bootout gui/$(id -u)/run.oxmcp.mount`. Platform details:
 | `--read-only-tools` | Mount only tools that the server marks `readOnlyHint`. |
 | `--policy-command PROGRAM`, `--policy-timeout SECONDS` | Asks a program to allow or block each tool call. |
 
+On macOS, repeat `--share-user USER` or `--share-group GROUP` immediately after `mount` to let multiple local users read the mount and run its tools. Each option accepts a local name or numeric ID. Tool calls use the mount’s policy, and bearer tokens stay in the mounting process. Shared users need to be able to traverse the mountpoint’s parent directories and run the installed `oxmcp-tool` helper.
+
 **Deprecated spellings.** `--tool-timeout` and `--exclude-tool` are aliases of `--request-timeout` and `--deny-tool`, and `MCPFS_BEARER_TOKEN` is an alias of `OXMCP_BEARER_TOKEN`. All three are removed in v0.5.0. The other pages use the current spellings. Details: [Linux](https://github.com/anatolykoptev/oxmcp/blob/main/docs/linux.md), [Security](https://github.com/anatolykoptev/oxmcp/blob/main/docs/security.md).
 
 ## Security model

@@ -69,6 +69,8 @@ For each call the program receives one line of JSON on stdin and no arguments:
 {"version":1,"event":"tools/call","server":"docs","tool":"search_openai_docs","arguments":{"query":"streaming"}}
 ```
 
+On a macOS mount with sharing enabled, the event also includes `uid` (the caller’s numeric UID) and `user` (the local account name, when available). A policy can use these fields to grant different tools to different users.
+
 The policy input (the JSON event written to the program's stdin) is limited to 8 MiB, the same limit as tool arguments, and a larger call is blocked because the policy input cannot be built.
 
 `server` is `null` in the single-server form. Exit status 0 before the time limit allows the call. The default is 5 seconds. Add `--policy-timeout SECONDS` with `--policy-command` directly after `mount` to allow more time, for example when the program asks a person to approve the call. The value can be fractional and must be positive and at most 300 seconds.

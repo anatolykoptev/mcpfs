@@ -13,8 +13,8 @@ use tokio::task::JoinSet;
 use crate::catalog_cache;
 use crate::tool_filter::ToolFilter;
 use crate::{
-    DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, ToolForm, credential, mcp, policy,
-    report, tree,
+    DEFAULT_REQUEST_TIMEOUT, MAX_REQUEST_TIMEOUT, NamingPolicy, ShareUsers, ToolForm, credential,
+    mcp, policy, report, tree,
 };
 
 /// The single-server default token, read from the mounting process's environment.
@@ -30,6 +30,15 @@ const TIMEOUT_ALIAS: &str = "--tool-timeout";
 const DENY_FLAG: &str = "--deny-tool";
 /// Deprecated spelling of [`DENY_FLAG`] from the fork; same list, removed in v0.5.0.
 const DENY_ALIAS: &str = "--exclude-tool";
+const SHARE_USER_FLAG: &str = "--share-user";
+const SHARE_GROUP_FLAG: &str = "--share-group";
+
+/// The raw `--share-user` and `--share-group` values, resolved after parsing.
+#[derive(Default)]
+struct ShareOptions {
+    users: Vec<String>,
+    groups: Vec<String>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Spelling {
@@ -502,6 +511,7 @@ fn leading_options<'a>(
     policy: &mut Option<PathBuf>,
     policy_timeout: &mut Option<Duration>,
     cache_dir: &mut Option<PathBuf>,
+    share: &mut ShareOptions,
     deprecated: &mut Deprecated,
 ) -> Result<&'a [OsString]> {
     // In the legacy named form the first token is a mountpoint, even if it
@@ -531,6 +541,24 @@ fn leading_options<'a>(
                 *cache_dir = Some(PathBuf::from(value));
                 args = tail;
             }
+            [flag, value, tail @ ..] if flag == SHARE_USER_FLAG || flag == SHARE_GROUP_FLAG => {
+                let list = if flag == SHARE_USER_FLAG {
+                    &mut share.users
+                } else {
+                    &mut share.groups
+                };
+                let name = value
+                    .to_str()
+                    .filter(|name| !name.is_empty())
+                    .with_context(|| {
+                        format!("{} requires a user name or uid", flag.to_string_lossy())
+                    })?;
+                list.push(name.into());
+                args = tail;
+            }
+            [flag, ..] if flag == SHARE_USER_FLAG || flag == SHARE_GROUP_FLAG => {
+                bail!("{} requires a user name or uid", flag.to_string_lossy())
+            }
             [flag, ..] if flag == "--policy-timeout" => {
                 const INVALID_TIMEOUT: &str =
                     "--policy-timeout requires positive seconds up to 300";
@@ -558,7 +586,9 @@ fn leading_options<'a>(
 /// Parse shared mount arguments, including the mount-wide policy, and return the default
 /// deadline for resource and tool requests. A named server can override the deadline in its
 /// options before `--command`.
-pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> {
+pub fn parse_mount(
+    args: &[OsString],
+) -> Result<(&Path, Vec<Server>, Duration, Option<ShareUsers>)> {
     let mut deprecated = Deprecated::default();
     let parsed = parse_mount_options(args, &mut deprecated)?;
     deprecated.report();
@@ -568,19 +598,29 @@ pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>, Duration)> 
 fn parse_mount_options<'a>(
     args: &'a [OsString],
     deprecated: &mut Deprecated,
-) -> Result<(&'a Path, Vec<Server>, Duration)> {
+) -> Result<(&'a Path, Vec<Server>, Duration, Option<ShareUsers>)> {
     let mut timeout = None;
     let mut policy = None;
     let mut policy_timeout = None;
     let mut cache_dir = None;
+    let mut sharing = ShareOptions::default();
     let args = leading_options(
         args,
         &mut timeout,
         &mut policy,
         &mut policy_timeout,
         &mut cache_dir,
+        &mut sharing,
         deprecated,
     )?;
+    let share = if sharing.users.is_empty() && sharing.groups.is_empty() {
+        None
+    } else {
+        Some(crate::share::parse_share_users(
+            &sharing.users,
+            &sharing.groups,
+        )?)
+    };
     ensure!(
         policy_timeout.is_none() || policy.is_some(),
         "--policy-timeout requires --policy-command"
@@ -634,6 +674,7 @@ fn parse_mount_options<'a>(
             Path::new(first),
             servers,
             timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
+            share,
         ));
     }
     let [mount, options @ ..] = options else {
@@ -646,6 +687,7 @@ fn parse_mount_options<'a>(
         Path::new(mount),
         vec![server],
         timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT),
+        share,
     ))
 }
 
@@ -1101,7 +1143,7 @@ mod tests {
             "file://b",
         ]
         .map(OsString::from);
-        let (mountpoint, servers, _) = parse_mount(&args).unwrap();
+        let (mountpoint, servers, _, _) = parse_mount(&args).unwrap();
         assert_eq!(mountpoint, Path::new("/mount"));
         let [local, remote] = servers.as_slice() else {
             panic!("expected two servers");
@@ -1133,7 +1175,7 @@ mod tests {
             "--read-only-tools",
         ]
         .map(OsString::from);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let filter = &servers[0].tool_filter;
         assert_eq!(filter.allow, ["list_*", "get_*"]);
         assert_eq!(filter.deny, ["*_private", "bad/?"]);
@@ -1148,7 +1190,7 @@ mod tests {
             .chain(command)
             .map(OsString::from)
             .collect::<Vec<_>>();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let server = &servers[0];
         assert_eq!(server.tool_filter.deny, ["write_*"]);
         assert!(server.tool_filter.allow.is_empty());
@@ -1178,7 +1220,7 @@ mod tests {
             "list_*",
         ]
         .map(OsString::from);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let [local, remote] = servers.as_slice() else {
             panic!("expected two servers");
         };
@@ -1256,7 +1298,7 @@ mod tests {
             "MCP_TEST_TOKEN",
         ]
         .map(OsString::from);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         assert_eq!(
             servers[0].token_command.as_deref(),
             Some(Path::new("/helper with spaces"))
@@ -1301,7 +1343,7 @@ mod tests {
             "fixture",
         ]
         .map(OsString::from);
-        let (mountpoint, servers, _) = parse_mount(&args).unwrap();
+        let (mountpoint, servers, _, _) = parse_mount(&args).unwrap();
         assert_eq!(mountpoint, Path::new("/mount"));
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
@@ -1335,7 +1377,7 @@ mod tests {
                 .chain(["/mnt", "--server", "a", "https://example.test"])
                 .map(OsString::from)
                 .collect();
-            let (mount, servers, timeout) = parse_mount(&args).unwrap();
+            let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
             assert_eq!(mount, Path::new("/mnt"));
             assert_eq!(timeout, Duration::from_millis(500));
             assert_eq!(
@@ -1397,7 +1439,7 @@ mod tests {
                     .chain(mount_args.iter().copied())
                     .map(OsString::from)
                     .collect();
-                let (mount, servers, timeout) = parse_mount(&args).unwrap();
+                let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
                 assert_eq!(mount, Path::new("/mnt"));
                 assert_eq!(timeout, Duration::from_millis(500));
                 assert_eq!(command_policy(&servers).unwrap().timeout(), expected);
@@ -1414,7 +1456,7 @@ mod tests {
             ("https://example.test/mcp", true),
         ] {
             let args = ["--cache-dir", "/tmp/oxmcp-cache", uri, "/mnt"];
-            let (_, servers, _) = parse_mount(&args.map(OsString::from)).unwrap();
+            let (_, servers, _, _) = parse_mount(&args.map(OsString::from)).unwrap();
             assert_eq!(servers[0].cache(&Ok(None)).is_some(), cached, "{uri}");
         }
     }
@@ -1434,7 +1476,7 @@ mod tests {
             "b",
             "https://example.test",
         ];
-        let (_, servers, _) = parse_mount(&named.map(OsString::from)).unwrap();
+        let (_, servers, _, _) = parse_mount(&named.map(OsString::from)).unwrap();
         assert_eq!(
             servers
                 .iter()
@@ -1450,7 +1492,7 @@ mod tests {
             "--",
             "fixture",
         ];
-        let (_, servers, _) = parse_mount(&single.map(OsString::from)).unwrap();
+        let (_, servers, _, _) = parse_mount(&single.map(OsString::from)).unwrap();
         assert_eq!(
             servers[0].cache_dir,
             Some(PathBuf::from("/tmp/oxmcp-cache"))
@@ -1551,7 +1593,7 @@ mod tests {
             ],
         ] {
             let args: Vec<_> = args.iter().map(OsString::from).collect();
-            let (mount, servers, timeout) = parse_mount(&args).unwrap();
+            let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
             assert_eq!(mount, Path::new("--request-timeout"));
             assert_eq!(servers[0].command, ["python3", "server.py"]);
             assert_eq!(timeout, DEFAULT_REQUEST_TIMEOUT);
@@ -1571,7 +1613,7 @@ mod tests {
                     .chain(["--server", "a", "https://example.test"])
                     .map(OsString::from)
                     .collect();
-                let (mount, servers, timeout) = parse_mount(&args).unwrap();
+                let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
                 assert_eq!(mount, Path::new(mountpoint));
                 assert_eq!(timeout, expected);
                 assert!(command_policy(&servers).is_none());
@@ -1588,7 +1630,7 @@ mod tests {
             "--server",
         ]
         .map(OsString::from);
-        let (mount, servers, timeout) = parse_mount(&args).unwrap();
+        let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
         assert_eq!(mount, Path::new("--request-timeout"));
         assert_eq!(timeout, DEFAULT_REQUEST_TIMEOUT);
         assert!(servers[0].name.is_none());
@@ -1611,7 +1653,7 @@ mod tests {
             "42",
         ]
         .map(OsString::from);
-        let (mount, servers, timeout) = parse_mount(&args).unwrap();
+        let (mount, servers, timeout, _) = parse_mount(&args).unwrap();
         assert_eq!(mount, Path::new("/mount"));
         assert_eq!(timeout, Duration::from_millis(125));
         assert_eq!(servers[0].command, ["program", "--request-timeout", "42"]);
@@ -1664,7 +1706,7 @@ mod tests {
             "30",
         ]
         .map(OsString::from);
-        let (_, servers, default) = parse_mount(&args).unwrap();
+        let (_, servers, default, _) = parse_mount(&args).unwrap();
         assert_eq!(default, Duration::from_millis(2500));
         assert_eq!(
             servers[0].request_timeout(default),
@@ -1754,7 +1796,7 @@ mod tests {
             "B_TOKEN",
         ]
         .map(OsString::from);
-        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let policy = command_policy(&servers).unwrap();
         let token_envs = token_environment(&servers);
         let Some(credential::Auth::Command(helper)) = servers[0].auth(None, token_envs) else {
@@ -1804,7 +1846,7 @@ mod tests {
                 name,
             ]
             .map(OsString::from);
-            let (_, servers, _) = parse_mount(&args).unwrap();
+            let (_, servers, _, _) = parse_mount(&args).unwrap();
             assert_eq!(
                 servers[0].bearer_token_with(snapshot).unwrap(),
                 Some(format!("token-of-{name}"))
@@ -1823,7 +1865,7 @@ mod tests {
     /// The state the timeout spelling must not change: mountpoint, per-server deadlines, default.
     fn timeout_state(args: &[&str]) -> (PathBuf, Vec<Option<Duration>>, Duration) {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let (mount, servers, default) = parse_mount(&args).unwrap();
+        let (mount, servers, default, _) = parse_mount(&args).unwrap();
         (
             mount.to_path_buf(),
             servers
@@ -1884,7 +1926,7 @@ mod tests {
         ]
         .map(OsString::from)
         .into();
-        let (mount, servers, default) = parse_mount(&args).unwrap();
+        let (mount, servers, default, _) = parse_mount(&args).unwrap();
         assert_eq!(mount, Path::new("/m"));
         assert_eq!(servers.len(), 2);
         for server in &servers {
@@ -1899,7 +1941,8 @@ mod tests {
     #[test]
     fn request_timeout_rejects_zero_negative_nan_and_more_than_an_hour() {
         let parse = |seconds: &str| {
-            parse_mount(&mount_args(&["--request-timeout", seconds])).map(|(_, servers, _)| servers)
+            parse_mount(&mount_args(&["--request-timeout", seconds]))
+                .map(|(_, servers, _, _)| servers)
         };
         // Mutation: converting before comparing (the old order) makes this RED BY ASSERTION.
         for bad in [
@@ -1967,7 +2010,7 @@ mod tests {
             "--exclude-tool",
             "w",
         ]);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         assert_eq!(servers[0].tool_filter.deny, ["x", "y", "w"]);
         assert_eq!(servers[0].tool_filter.allow, ["z"]);
         let error = parse_mount(&mount_args(&["--exclude-tool"])).err().unwrap();
@@ -2085,7 +2128,7 @@ mod tests {
             .chain(extra.iter().copied())
             .map(Into::into)
             .collect();
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         let (_, sessions, statuses) = start_servers(
             servers,
             NamingPolicy::Posix,
@@ -2248,7 +2291,7 @@ mod tests {
             "B_TOKEN",
         ]
         .map(OsString::from);
-        let (_, servers, _) = parse_mount(&args).unwrap();
+        let (_, servers, _, _) = parse_mount(&args).unwrap();
         assert_eq!(
             servers[0].token_file.as_ref().map(|file| file.path()),
             Some(Path::new("/run/a.token"))
@@ -2317,7 +2360,7 @@ mod tests {
             script.into_os_string(),
             OsString::from("--fail-tools-page-2"),
         ];
-        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let server = servers.pop().unwrap();
         let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
         let bytes = paths.bytes.clone();
@@ -2350,7 +2393,7 @@ mod tests {
         let (_cancel, cancelled) = watch::channel(());
         let tools = ToolForm::bash("oxmcp-tool");
         let start = |limit: usize| {
-            let (_, mut servers, _) = parse_mount(&args).unwrap();
+            let (_, mut servers, _, _) = parse_mount(&args).unwrap();
             let mut paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
             paths.bytes = CatalogBudget::with_limit(limit);
             (servers.pop().unwrap(), paths)
@@ -2396,7 +2439,7 @@ mod tests {
         let (cancel, cancelled) = watch::channel(());
         cancel.send_replace(());
         let captured = crate::Captured::start();
-        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
         let started = start_server(
             servers.pop().unwrap(),
@@ -2419,7 +2462,7 @@ mod tests {
             .into();
         let (_cancel, cancelled) = watch::channel(());
         let captured = crate::Captured::start();
-        let (_, mut servers, _) = parse_mount(&args).unwrap();
+        let (_, mut servers, _, _) = parse_mount(&args).unwrap();
         let paths = tree::Paths::for_mount(1, false).unwrap().pop().unwrap();
         let started = start_server(
             servers.pop().unwrap(),
