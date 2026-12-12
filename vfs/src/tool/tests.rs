@@ -672,3 +672,39 @@ fn option_analysis_skips_descriptive_text_and_stops_at_its_work_budget() {
     assert_eq!(options.fields["count"], "integer");
     assert!(help::option_types(&schema, 4).is_none());
 }
+
+#[test]
+fn reserved_local_options_are_exactly_the_ones_the_generated_tool_handles_itself() {
+    let candidates = reserved_option_candidates();
+    let properties: Map<String, Value> = candidates
+        .iter()
+        .map(|name| (name.clone(), json!({"type":"string"})))
+        .collect();
+    let desc = json!({"inputSchema":{"type":"object","properties":properties}});
+    let rendered = script(Path::new("/a b/c'd"), Path::new(DEFAULT_BASH), "t", &desc);
+    for name in &candidates {
+        let flag = format!("--{name}");
+        let joined = format!("{flag}=true");
+        let expected_local = RESERVED_LOCAL_OPTIONS.contains(&name.as_str());
+        for args in [[flag.as_str(), "true"].as_slice(), &[joined.as_str()]] {
+            let output = shell_script(&rendered, args);
+            if args == ["--help=true"] {
+                assert_eq!(output.status.code(), Some(2));
+            } else {
+                assert!(
+                    output.status.success(),
+                    "{args:?} was rejected, stderr: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            let stdout = std::str::from_utf8(&output.stdout).unwrap();
+            let words: Vec<_> = stdout.split_terminator('\0').collect();
+            assert_eq!(
+                words.ends_with(&["--fields", name, "string", "true"]),
+                !expected_local,
+                "{args:?}: --{name} {} reach the driver as a --fields entry, driver received: {words:?}",
+                if expected_local { "must not" } else { "must" }
+            );
+        }
+    }
+}

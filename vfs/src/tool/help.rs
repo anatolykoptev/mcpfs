@@ -407,10 +407,12 @@ fn schema(
         let option_type = option_type(specs, root, composed, work);
         work.0.ok_or(fmt::Error)?;
         let named = flags && option_type != "json-only" && super::is_option_name(name);
-        let prefix = match *name {
-            "help" | "pretty" | "spill" if named => "-- --",
-            _ if named => "--",
-            _ => "",
+        let prefix = if !named {
+            ""
+        } else if super::RESERVED_LOCAL_OPTIONS.contains(name) {
+            "-- --"
+        } else {
+            "--"
         };
         let status = if required.contains(name) {
             " (required)"
