@@ -150,6 +150,45 @@ test('the deadline covers the redirect chain', async () => {
   }
 });
 
+// Mutation: re-arming the timer inside `step` makes `get` resolve and the test RED BY
+// ASSERTION (`assert.rejects` fails because the promise resolved).
+test('the deadline is one clock for the whole redirect chain', async (t) => {
+  // A fake client on the mocked clock: four redirectors answer 200 ms after each request
+  // and the last URL answers 200 ms after that, 1000 ms in total. One 500 ms deadline must
+  // fire at 500 ms; a timer re-armed per hop stays under 200 ms at every hop, so the chain
+  // resolves and the assertion below fails.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const chain = ['https://hop1.test/a', 'https://hop2.test/b', 'https://hop3.test/c', 'https://hop4.test/d'];
+  const locations = new Map([
+    [chain[0], chain[1]],
+    [chain[1], chain[2]],
+    [chain[2], chain[3]],
+    [chain[3], 'https://final.test/e'],
+  ]);
+  const client = {
+    get(url, opts, cb) {
+      setTimeout(() => {
+        const last = !locations.has(url);
+        const res = Object.assign(new EventEmitter(), {
+          statusCode: last ? 200 : 302,
+          headers: last ? {} : { location: locations.get(url) },
+          resume() {},
+        });
+        cb(res);
+        if (last) {
+          res.emit('data', Buffer.from('final body'));
+          res.emit('end');
+        }
+      }, 200);
+      return Object.assign(new EventEmitter(), { destroy() {} });
+    },
+  };
+  const p = get(chain[0], { timeoutMs: 500, client });
+  // Five hops of 200 ms each, past the 500 ms deadline as one clock.
+  for (let i = 0; i < 5; i++) await t.mock.timers.tick(200);
+  await assert.rejects(p, /timed out after 500 ms/);
+});
+
 test('a redirect to http rejects instead of throwing out of the response callback', async () => {
   let first = true;
   const client = {
