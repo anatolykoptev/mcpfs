@@ -2,6 +2,24 @@
 
 All notable changes to OxMCP are listed here, newest first.
 
+## [0.4.3](https://github.com/anatolykoptev/oxmcp/compare/v0.4.2...v0.4.3) (2026-12-12)
+
+
+### Added
+
+* **vfs:** mount a failed server from its catalog cache ([#27](https://github.com/anatolykoptev/oxmcp/issues/27)) ([#78](https://github.com/anatolykoptev/oxmcp/issues/78)) ([872f822](https://github.com/anatolykoptev/oxmcp/commit/872f822d15cc127fb083bd9be433ae26504635a6))
+
+
+### Fixed
+
+* **vfs:** a cancelled startup is a distinct error and is not reported as a failure ([#80](https://github.com/anatolykoptev/oxmcp/issues/80)) ([#86](https://github.com/anatolykoptev/oxmcp/issues/86)) ([891013a](https://github.com/anatolykoptev/oxmcp/commit/891013afe952af0d35989546610de1c9aab26933))
+
+
+### Changed
+
+* **mcp:** one page-admission function for live and replayed listings; record a page without a second copy ([#63](https://github.com/anatolykoptev/oxmcp/issues/63)) ([#85](https://github.com/anatolykoptev/oxmcp/issues/85)) ([b5ff1ef](https://github.com/anatolykoptev/oxmcp/commit/b5ff1ef9c2c5c17ad6bcacb1c7190d3d640e9c17))
+* **tool:** define the reserved local options once ([#67](https://github.com/anatolykoptev/oxmcp/issues/67)) ([40f7c29](https://github.com/anatolykoptev/oxmcp/commit/40f7c29cf73c2d1e3851af24ec9234f885bfbff2))
+
 ## [0.4.2](https://github.com/anatolykoptev/oxmcp/compare/v0.4.1...v0.4.2) (2026-12-11)
 
 
